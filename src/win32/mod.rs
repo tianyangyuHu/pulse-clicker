@@ -15,7 +15,7 @@ use std::ptr;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
-    LPARAM,
+    LPARAM, POINT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
@@ -27,12 +27,19 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(windows)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    SW_RESTORE, SW_SHOWNORMAL,
 };
+
+use crate::config::{MouseButton, WorkMode};
 
 pub const APP_WINDOW_TITLE: &str = "PulseClicker · 连点器";
 const MUTEX_NAME: &str = "Local\\PulseClicker_SingleInstance_Mutex";
@@ -299,5 +306,142 @@ pub fn restart_as_admin() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("仅支持 Windows 平台提权".to_owned())
+    }
+}
+
+/// Pure decision rule for suspending injection while PulseClicker itself is targeted:
+/// - All modes suspend when PulseClicker is the active foreground window.
+/// - Pointer modes (Click / Scroll) also suspend when the cursor hovers over PulseClicker
+///   (important when Always-On-Top is enabled so the user can always reach the Stop button).
+pub fn should_suspend_for_self_window(
+    mode: WorkMode,
+    self_foreground: bool,
+    cursor_over_self: bool,
+) -> bool {
+    match mode {
+        WorkMode::Click | WorkMode::Scroll => self_foreground || cursor_over_self,
+        WorkMode::Keyboard => self_foreground,
+    }
+}
+
+/// Check live whether injection should currently pause because PulseClicker is foreground or hovered.
+pub fn is_self_window_active_for_mode(mode: WorkMode) -> bool {
+    let fg = is_self_foreground();
+    if fg {
+        return true;
+    }
+    let hovered = matches!(mode, WorkMode::Click | WorkMode::Scroll) && is_cursor_over_self();
+    should_suspend_for_self_window(mode, fg, hovered)
+}
+
+#[cfg(windows)]
+pub fn is_self_foreground() -> bool {
+    // SAFETY: Standard read-only Win32 foreground window PID lookup.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_self_foreground() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn is_cursor_over_self() -> bool {
+    // SAFETY: Standard read-only Win32 cursor hit-test against our own process PID.
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_cursor_over_self() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn is_mouse_button_physically_down(button: MouseButton) -> bool {
+    let vk = match button {
+        MouseButton::Left => VK_LBUTTON,
+        MouseButton::Right => VK_RBUTTON,
+        MouseButton::Middle => VK_MBUTTON,
+        MouseButton::X1 => VK_XBUTTON1,
+        MouseButton::X2 => VK_XBUTTON2,
+    };
+    // SAFETY: Read-only Win32 key state query.
+    unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_mouse_button_physically_down(_button: MouseButton) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_window_suspend_rules_handle_foreground_and_hover() {
+        // Any mode suspends when PulseClicker itself is the active foreground window.
+        assert!(should_suspend_for_self_window(WorkMode::Click, true, false));
+        assert!(should_suspend_for_self_window(
+            WorkMode::Scroll,
+            true,
+            false
+        ));
+        assert!(should_suspend_for_self_window(
+            WorkMode::Keyboard,
+            true,
+            false
+        ));
+
+        // Pointer modes also suspend when cursor hovers over an Always-On-Top PulseClicker window.
+        assert!(should_suspend_for_self_window(WorkMode::Click, false, true));
+        assert!(should_suspend_for_self_window(
+            WorkMode::Scroll,
+            false,
+            true
+        ));
+        // Keyboard mode still runs when target game is foreground even if mouse hovers PulseClicker.
+        assert!(!should_suspend_for_self_window(
+            WorkMode::Keyboard,
+            false,
+            true
+        ));
+
+        // All modes run normally when target app is foreground and pointer is outside PulseClicker.
+        assert!(!should_suspend_for_self_window(
+            WorkMode::Click,
+            false,
+            false
+        ));
+        assert!(!should_suspend_for_self_window(
+            WorkMode::Scroll,
+            false,
+            false
+        ));
+        assert!(!should_suspend_for_self_window(
+            WorkMode::Keyboard,
+            false,
+            false
+        ));
     }
 }

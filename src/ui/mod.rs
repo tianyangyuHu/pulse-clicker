@@ -27,7 +27,6 @@ use crate::win32::keys::{KeyBinding, VK_ESCAPE};
 use crate::win32::{is_elevated, restart_as_admin, SingleInstanceGuard};
 
 const TOAST_TTL: Duration = Duration::from_secs(4);
-const UI_CLICK_START_DELAY: Duration = Duration::from_millis(1500);
 
 struct Toast {
     short_text: String,
@@ -72,7 +71,6 @@ pub struct PulseClickerApp {
     single_instance: SingleInstanceGuard,
     profile_ui: ProfilePanelState,
     capturing: Option<CaptureTarget>,
-    pending_start_until: Option<Instant>,
     elevated: bool,
     applied_topmost: bool,
     dirty_since: Option<Instant>,
@@ -141,7 +139,6 @@ impl PulseClickerApp {
             single_instance,
             profile_ui: ProfilePanelState::default(),
             capturing: None,
-            pending_start_until: None,
             elevated: is_elevated(),
             applied_topmost: topmost,
             dirty_since: None,
@@ -187,14 +184,13 @@ impl PulseClickerApp {
     }
 
     fn is_busy(&self) -> bool {
-        self.engine.is_running() || self.pending_start_until.is_some()
+        self.engine.is_running()
     }
 
-    fn start_engine_now(&mut self) {
+    fn start_engine(&mut self) {
         if self.engine.is_running() {
             return;
         }
-        self.pending_start_until = None;
         self.capturing = None;
         self.profile_ui.renaming = false;
         self.profile_ui.just_started_rename = false;
@@ -203,35 +199,15 @@ impl PulseClickerApp {
         self.engine.start(&profile);
     }
 
-    fn start_from_ui_button(&mut self) {
-        if self.is_busy() {
-            return;
-        }
-        self.capturing = None;
-        self.profile_ui.renaming = false;
-        self.sync_hotkey_filter();
-        // Give the user 1.5s to move the pointer off PulseClicker before injecting mouse clicks,
-        // preventing accidental self-clicking or trapping Hold-mode mouse capture on our own window.
-        if self.config.active().mode == WorkMode::Click {
-            self.pending_start_until = Some(Instant::now() + UI_CLICK_START_DELAY);
-            self.set_toast("请在 1.5 秒内将鼠标移至目标窗口（用 F6 可即时启停）", false);
-        } else {
-            self.start_engine_now();
-        }
-    }
-
-    fn stop_all(&mut self) {
-        if self.pending_start_until.take().is_some() {
-            self.set_toast("已取消启动倒计时", false);
-        }
+    fn stop_engine(&mut self) {
         self.engine.stop();
     }
 
-    fn toggle_from_hotkey(&mut self) {
-        if self.is_busy() {
-            self.stop_all();
+    fn toggle_engine(&mut self) {
+        if self.engine.is_running() {
+            self.stop_engine();
         } else {
-            self.start_engine_now();
+            self.start_engine();
         }
     }
 
@@ -317,7 +293,7 @@ impl PulseClickerApp {
 
             let hotkeys = &self.config.active().hotkeys;
             if hotkeys.toggle.matches_hotkey(ev.vk, ev.extended) {
-                self.toggle_from_hotkey();
+                self.toggle_engine();
             } else if hotkeys.switch_mode.matches_hotkey(ev.vk, ev.extended) {
                 self.cycle_mode();
             }
@@ -325,7 +301,7 @@ impl PulseClickerApp {
     }
 
     fn request_admin_restart(&mut self, ctx: &egui::Context) {
-        self.stop_all();
+        self.stop_engine();
         if self.dirty_since.is_some() {
             self.save_now();
         }
@@ -347,11 +323,8 @@ impl PulseClickerApp {
     }
 
     fn counter_text(&self) -> String {
-        if let Some(until) = self.pending_start_until {
-            let secs = until
-                .checked_duration_since(Instant::now())
-                .map_or(0.0, |d| d.as_secs_f64());
-            return format!("即将开始: {secs:.1} 秒（请移至目标窗口）");
+        if self.engine.is_running() && self.engine.is_paused_for_self() {
+            return "本窗口在最上层，切到目标窗口自动生效".to_owned();
         }
         let mode = if self.engine.is_running() {
             self.engine.active_mode()
@@ -388,15 +361,12 @@ impl PulseClickerApp {
         }
     }
 
-    fn status_pill(&self) -> (String, Color32, Color32) {
-        if let Some(until) = self.pending_start_until {
-            let secs = until
-                .checked_duration_since(Instant::now())
-                .map_or(0.0, |d| d.as_secs_f64());
-            return (format!("准备 {secs:.1}s"), C_AMBER_BG, C_AMBER);
-        }
+    fn status_pill(&self) -> (&'static str, Color32, Color32) {
         if !self.engine.is_running() {
-            return ("已停止".to_owned(), C_RED_BG, C_RED);
+            return ("已停止", C_RED_BG, C_RED);
+        }
+        if self.engine.is_paused_for_self() {
+            return ("本窗暂停", C_AMBER_BG, C_AMBER);
         }
         let text = match (self.engine.active_mode(), self.engine.active_action()) {
             (WorkMode::Scroll, _) => "滚轮中",
@@ -405,7 +375,7 @@ impl PulseClickerApp {
             (WorkMode::Keyboard, TriggerAction::Repeat) => "连按中",
             (WorkMode::Click, TriggerAction::Repeat) => "连点中",
         };
-        (text.to_owned(), C_GREEN_BG, C_GREEN)
+        (text, C_GREEN_BG, C_GREEN)
     }
 }
 
@@ -420,7 +390,7 @@ impl Drop for PulseClickerApp {
 
 impl eframe::App for PulseClickerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_all();
+        self.stop_engine();
         if !self.skip_exit_save && self.dirty_since.is_some() {
             self.save_now();
         }
@@ -429,15 +399,6 @@ impl eframe::App for PulseClickerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_hotkeys(ctx);
         self.flush_debounced_save();
-
-        // Advance UI button start countdown if active.
-        if let Some(until) = self.pending_start_until {
-            if Instant::now() >= until {
-                self.start_engine_now();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
 
         if self.engine.is_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -454,7 +415,7 @@ impl eframe::App for PulseClickerApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.stop_all();
+            self.stop_engine();
             if !self.skip_exit_save && self.dirty_since.is_some() {
                 self.save_now();
             }
@@ -472,17 +433,15 @@ impl eframe::App for PulseClickerApp {
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!locked, |ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.config.topmost,
-                                RichText::new("窗口置顶").size(12.5).color(C_TEXT),
-                            )
-                            .changed()
-                        {
-                            self.mark_dirty();
-                        }
-                    });
+                    if ui
+                        .checkbox(
+                            &mut self.config.topmost,
+                            RichText::new("窗口置顶").size(12.5).color(C_TEXT),
+                        )
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
                     if self.config.topmost != self.applied_topmost {
                         self.applied_topmost = self.config.topmost;
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -534,16 +493,11 @@ impl eframe::App for PulseClickerApp {
                         .inner
                         .clicked()
                     {
-                        self.start_from_ui_button();
+                        self.start_engine();
                     }
 
-                    let stop_label = if self.pending_start_until.is_some() {
-                        "✕  取 消"
-                    } else {
-                        "⏹  停 止"
-                    };
                     let stop_btn = egui::Button::new(
-                        RichText::new(stop_label)
+                        RichText::new("⏹  停 止")
                             .size(15.0)
                             .strong()
                             .color(Color32::WHITE),
@@ -563,7 +517,7 @@ impl eframe::App for PulseClickerApp {
                         .inner
                         .clicked()
                     {
-                        self.stop_all();
+                        self.stop_engine();
                     }
                 });
             });
@@ -589,7 +543,7 @@ impl eframe::App for PulseClickerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (pill_text, pill_bg, pill_fg) = self.status_pill();
-                        badge(ui, &pill_text, pill_bg, pill_fg);
+                        badge(ui, pill_text, pill_bg, pill_fg);
 
                         if self.elevated {
                             badge(ui, "管理员", C_GREEN_BG, C_GREEN);
