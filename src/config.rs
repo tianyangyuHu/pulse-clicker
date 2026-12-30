@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -259,6 +260,17 @@ impl Profile {
         if self.hotkeys.switch_mode.vk == 0 {
             self.hotkeys.switch_mode = KeyBinding::f7();
         }
+        // Resolve duplicate toggle / switch_mode hotkey collision so both remain reachable.
+        if self.hotkeys.toggle.matches_hotkey(
+            self.hotkeys.switch_mode.vk,
+            self.hotkeys.switch_mode.extended,
+        ) {
+            self.hotkeys.switch_mode = if self.hotkeys.toggle.vk != KeyBinding::f7().vk {
+                KeyBinding::f7()
+            } else {
+                KeyBinding::f8()
+            };
+        }
     }
 }
 
@@ -444,6 +456,17 @@ pub fn resolve_storage_mode(exe_dir: &Path, appdata_dir: Option<&Path>) -> Stora
     StorageMode::Portable(local_cfg)
 }
 
+#[derive(Debug)]
+pub struct LoadReport {
+    pub config: AppConfig,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveOutcome {
+    pub fell_back_to_portable: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     exe_dir: PathBuf,
@@ -465,45 +488,104 @@ impl ConfigStore {
         &self.mode
     }
 
-    pub fn load(&self) -> AppConfig {
+    pub fn load_with_report(&self) -> LoadReport {
         let path = self.mode.path();
-        let Ok(raw) = fs::read_to_string(path) else {
-            return AppConfig::default();
+        if !path.exists() {
+            return LoadReport {
+                config: AppConfig::default(),
+                warning: None,
+            };
+        }
+        let raw = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                return LoadReport {
+                    config: AppConfig::default(),
+                    warning: Some(format!("读取配置失败，已临时使用默认设置: {err}")),
+                };
+            }
         };
-        let mut cfg: AppConfig = toml::from_str(&raw).unwrap_or_default();
-        cfg.sanitize();
-        cfg
+        match toml::from_str::<AppConfig>(&raw) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                LoadReport {
+                    config: cfg,
+                    warning: None,
+                }
+            }
+            Err(err) => {
+                let backup = path.with_extension("toml.corrupt.bak");
+                let backup_note = match fs::copy(path, &backup) {
+                    Ok(_) => format!(
+                        "配置格式损坏，已备份为 {} 并恢复默认 ({err})",
+                        backup
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("config.toml.corrupt.bak")
+                    ),
+                    Err(_) => format!("配置格式损坏，已恢复默认设置 ({err})"),
+                };
+                LoadReport {
+                    config: AppConfig::default(),
+                    warning: Some(backup_note),
+                }
+            }
+        }
     }
 
-    pub fn save(&mut self, config: &AppConfig) -> Result<(), String> {
+    pub fn save(&mut self, config: &AppConfig) -> Result<SaveOutcome, String> {
         let content = toml::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {e}"))?;
         match write_config_atomic(self.mode.path(), &content) {
-            Ok(()) => Ok(()),
-            Err(primary_err) if matches!(self.mode, StorageMode::AppData(_)) => {
+            Ok(()) => Ok(SaveOutcome {
+                fell_back_to_portable: false,
+            }),
+            Err((kind, primary_err))
+                if matches!(self.mode, StorageMode::AppData(_))
+                    && matches!(
+                        kind,
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::AlreadyExists
+                    ) =>
+            {
                 let fallback = self.exe_dir.join("config.toml");
                 match write_config_atomic(&fallback, &content) {
                     Ok(()) => {
                         self.mode = StorageMode::Portable(fallback);
-                        Ok(())
+                        Ok(SaveOutcome {
+                            fell_back_to_portable: true,
+                        })
                     }
                     Err(_) => Err(primary_err),
                 }
             }
-            Err(err) => Err(err),
+            Err((_, err)) => Err(err),
         }
     }
 }
 
-fn write_config_atomic(path: &Path, content: &str) -> Result<(), String> {
+fn write_config_atomic(path: &Path, content: &str) -> Result<(), (io::ErrorKind, String)> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| (e.kind(), format!("创建配置目录失败: {e}")))?;
     }
     let tmp_path = path.with_extension("toml.tmp");
-    fs::write(&tmp_path, content).map_err(|e| format!("写入临时配置失败: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err((err.kind(), format!("写入临时配置失败: {err}")));
     }
-    fs::rename(&tmp_path, path).map_err(|e| format!("替换配置文件失败: {e}"))
+    // Directly rename without removing target first: Rust's `fs::rename` on Windows uses
+    // `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` atomically.
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err((err.kind(), format!("替换配置文件失败: {err}")));
+    }
+    Ok(())
 }
 
 pub fn serialize_profile(profile: &Profile, as_json: bool) -> Result<String, String> {
@@ -585,6 +667,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_resolves_duplicate_hotkeys() {
+        let mut profile = Profile {
+            hotkeys: HotkeySettings {
+                toggle: KeyBinding::f6(),
+                switch_mode: KeyBinding::f6(),
+            },
+            ..Default::default()
+        };
+        profile.sanitize();
+        assert_eq!(profile.hotkeys.toggle, KeyBinding::f6());
+        assert_eq!(profile.hotkeys.switch_mode, KeyBinding::f7());
+
+        let mut profile2 = Profile {
+            hotkeys: HotkeySettings {
+                toggle: KeyBinding::f7(),
+                switch_mode: KeyBinding::f7(),
+            },
+            ..Default::default()
+        };
+        profile2.sanitize();
+        assert_eq!(profile2.hotkeys.toggle, KeyBinding::f7());
+        assert_eq!(profile2.hotkeys.switch_mode, KeyBinding::f8());
+    }
+
+    #[test]
     fn legacy_single_click_mode_alias_deserializes_to_repeat() {
         let raw = r#"
 name = "旧方案"
@@ -653,6 +760,29 @@ cps = 25.0
     }
 
     #[test]
+    fn corrupt_config_is_backed_up_and_warns() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+        fs::write(&cfg_path, "this = [unclosed").unwrap();
+
+        let store = ConfigStore {
+            exe_dir: base.clone(),
+            mode: StorageMode::Portable(cfg_path.clone()),
+        };
+        let report = store.load_with_report();
+        assert!(report.warning.is_some());
+        assert_eq!(report.config, AppConfig::default());
+        assert!(base.join("config.toml.corrupt.bak").exists());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "this = [unclosed");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn resolve_storage_prefers_portable_when_marker_or_config_exists() {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -679,8 +809,9 @@ cps = 25.0
         };
         let mut cfg = AppConfig::default();
         cfg.create_profile("便携测试", true);
-        store.save(&cfg).unwrap();
-        let loaded = store.load();
+        let outcome = store.save(&cfg).unwrap();
+        assert!(!outcome.fell_back_to_portable);
+        let loaded = store.load_with_report().config;
         assert_eq!(loaded, cfg);
 
         let _ = fs::remove_dir_all(&base);
@@ -702,7 +833,8 @@ cps = 25.0
             mode: StorageMode::AppData(blocking_file.join("pulse-clicker").join("config.toml")),
         };
         let cfg = AppConfig::default();
-        store.save(&cfg).unwrap();
+        let outcome = store.save(&cfg).unwrap();
+        assert!(outcome.fell_back_to_portable);
         assert_eq!(
             store.storage_mode(),
             &StorageMode::Portable(exe_dir.join("config.toml"))

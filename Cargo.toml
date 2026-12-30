@@ -2,6 +2,8 @@
 name = "pulse-clicker"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.80"
+authors = ["PulseClicker Contributors"]
 description = "Lightweight, high-precision native Windows auto clicker built with Rust, Win32 SendInput, and egui."
 license = "MIT"
 readme = "README.md"

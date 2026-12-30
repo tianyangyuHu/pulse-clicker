@@ -6,8 +6,8 @@ use crate::config::{
 };
 use crate::engine::pulse_rate_hz;
 use crate::ui::widgets::{
-    card, chip, hint, int_slider_row, segmented, small_accent_button, small_button, speed_row,
-    C_ACCENT, C_CHIP, C_HOVER, C_MUTED, C_TEXT,
+    card, chip, hint, int_slider_row, segmented, small_accent_button, small_button,
+    small_danger_button, speed_row, C_ACCENT, C_CHIP, C_HOVER, C_MUTED, C_RED, C_RED_BG, C_TEXT,
 };
 use crate::win32::keys::KeyBinding;
 
@@ -42,7 +42,7 @@ const PULSE_PRESETS: &[(u32, u32, &str)] = &[
     (500, 100, "500/100"),
 ];
 
-pub fn render_mode_card(ui: &mut Ui, profile: &mut Profile, running: bool) -> bool {
+pub fn render_mode_card(ui: &mut Ui, profile: &mut Profile, locked: bool) -> bool {
     let mut changed = false;
     card(ui, "模式", |ui| {
         if segmented(
@@ -53,7 +53,7 @@ pub fn render_mode_card(ui: &mut Ui, profile: &mut Profile, running: bool) -> bo
                 (WorkMode::Scroll, WorkMode::Scroll.label()),
                 (WorkMode::Keyboard, WorkMode::Keyboard.label()),
             ],
-            !running,
+            !locked,
         ) {
             changed = true;
         }
@@ -65,7 +65,7 @@ pub fn render_settings_card(
     ui: &mut Ui,
     profile: &mut Profile,
     capturing: &mut Option<CaptureTarget>,
-    running: bool,
+    locked: bool,
 ) -> (bool, bool) {
     let mut changed = false;
     let mut reset_counter = false;
@@ -84,7 +84,7 @@ pub fn render_settings_card(
                             (TriggerAction::Pulse, TriggerAction::Pulse.click_label()),
                             (TriggerAction::Hold, TriggerAction::Hold.click_label()),
                         ],
-                        !running,
+                        !locked,
                     ) {
                         changed = true;
                         reset_counter = true;
@@ -94,7 +94,7 @@ pub fn render_settings_card(
                 ui.add_space(8.0);
                 match profile.click.action {
                     TriggerAction::Repeat => {
-                        if speed_row(ui, "CPS", &mut profile.click.cps, CLICK_PRESETS, !running) {
+                        if speed_row(ui, "CPS", &mut profile.click.cps, CLICK_PRESETS, !locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
@@ -104,7 +104,7 @@ pub fn render_settings_card(
                             " ms",
                             &mut profile.click.hold_ms,
                             0..=MAX_REPEAT_HOLD_MS,
-                            !running,
+                            !locked,
                         ) {
                             changed = true;
                         }
@@ -114,7 +114,7 @@ pub fn render_settings_card(
                             ui,
                             &mut profile.click.press_ms,
                             &mut profile.click.release_ms,
-                            !running,
+                            !locked,
                         ) {
                             changed = true;
                         }
@@ -135,7 +135,7 @@ pub fn render_settings_card(
                     chip(ui, profile.click.button.label(), 54.0);
                 });
                 ui.add_space(5.0);
-                ui.add_enabled_ui(!running, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     ui.columns(MouseButton::ALL.len(), |cols| {
                         for (col, &btn_kind) in cols.iter_mut().zip(MouseButton::ALL.iter()) {
                             let selected = profile.click.button == btn_kind;
@@ -191,14 +191,14 @@ pub fn render_settings_card(
                             (ScrollDirection::Up, ScrollDirection::Up.label()),
                             (ScrollDirection::Down, ScrollDirection::Down.label()),
                         ],
-                        !running,
+                        !locked,
                     ) {
                         changed = true;
                     }
                 });
 
                 ui.add_space(8.0);
-                if speed_row(ui, "SPS", &mut profile.scroll.sps, RATE_PRESETS, !running) {
+                if speed_row(ui, "SPS", &mut profile.scroll.sps, RATE_PRESETS, !locked) {
                     changed = true;
                 }
 
@@ -209,7 +209,7 @@ pub fn render_settings_card(
                     " 行",
                     &mut profile.scroll.lines_per_tick,
                     1..=20,
-                    !running,
+                    !locked,
                 ) {
                     changed = true;
                 }
@@ -233,7 +233,7 @@ pub fn render_settings_card(
                             (TriggerAction::Pulse, TriggerAction::Pulse.keyboard_label()),
                             (TriggerAction::Hold, TriggerAction::Hold.keyboard_label()),
                         ],
-                        !running,
+                        !locked,
                     ) {
                         changed = true;
                         reset_counter = true;
@@ -241,7 +241,8 @@ pub fn render_settings_card(
                 });
 
                 ui.add_space(7.0);
-                let key_text = if *capturing == Some(CaptureTarget::KeyboardKey) {
+                let is_capturing_key = *capturing == Some(CaptureTarget::KeyboardKey);
+                let key_text = if is_capturing_key {
                     "请按任意键 (Esc 取消)...".to_owned()
                 } else {
                     profile.keyboard.key.display_label()
@@ -253,7 +254,7 @@ pub fn render_settings_card(
                 });
 
                 ui.add_space(5.0);
-                ui.add_enabled_ui(!running, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     ui.columns(4, |cols| {
                         let presets = [
                             (KeyBinding::space(), "空格"),
@@ -261,7 +262,7 @@ pub fn render_settings_card(
                             (KeyBinding::lshift(), "LShift"),
                         ];
                         for (idx, (preset, label)) in presets.into_iter().enumerate() {
-                            let selected = profile.keyboard.key == preset;
+                            let selected = !is_capturing_key && profile.keyboard.key == preset;
                             let (fill, fg) = if selected {
                                 (C_ACCENT, Color32::WHITE)
                             } else {
@@ -281,16 +282,26 @@ pub fn render_settings_card(
                             }
                         }
 
-                        let custom_btn =
-                            egui::Button::new(RichText::new("自定义…").size(11.5).color(C_ACCENT))
-                                .fill(C_HOVER)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(5));
+                        let (custom_label, custom_fill, custom_fg) = if is_capturing_key {
+                            ("取消", C_RED_BG, C_RED)
+                        } else {
+                            ("自定义…", C_HOVER, C_ACCENT)
+                        };
+                        let custom_btn = egui::Button::new(
+                            RichText::new(custom_label).size(11.5).color(custom_fg),
+                        )
+                        .fill(custom_fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5));
                         if cols[3]
                             .add_sized(Vec2::new(cols[3].available_width(), 25.0), custom_btn)
                             .clicked()
                         {
-                            *capturing = Some(CaptureTarget::KeyboardKey);
+                            *capturing = if is_capturing_key {
+                                None
+                            } else {
+                                Some(CaptureTarget::KeyboardKey)
+                            };
                         }
                     });
                 });
@@ -298,7 +309,7 @@ pub fn render_settings_card(
                 ui.add_space(8.0);
                 match profile.keyboard.action {
                     TriggerAction::Repeat => {
-                        if speed_row(ui, "KPS", &mut profile.keyboard.kps, RATE_PRESETS, !running) {
+                        if speed_row(ui, "KPS", &mut profile.keyboard.kps, RATE_PRESETS, !locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
@@ -308,7 +319,7 @@ pub fn render_settings_card(
                             " ms",
                             &mut profile.keyboard.hold_ms,
                             0..=MAX_REPEAT_HOLD_MS,
-                            !running,
+                            !locked,
                         ) {
                             changed = true;
                         }
@@ -318,7 +329,7 @@ pub fn render_settings_card(
                             ui,
                             &mut profile.keyboard.press_ms,
                             &mut profile.keyboard.release_ms,
-                            !running,
+                            !locked,
                         ) {
                             changed = true;
                         }
@@ -333,7 +344,7 @@ pub fn render_settings_card(
                 }
 
                 ui.add_space(7.0);
-                ui.add_enabled_ui(!running, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     if ui
                         .checkbox(
                             &mut profile.keyboard.use_scancode,
@@ -437,12 +448,13 @@ pub fn render_hotkey_card(
     ui: &mut Ui,
     profile: &mut Profile,
     capturing: &mut Option<CaptureTarget>,
-    running: bool,
+    locked: bool,
 ) -> bool {
     let mut changed = false;
 
     card(ui, "全局热键 (任意窗口生效)", |ui| {
-        let toggle_label = if *capturing == Some(CaptureTarget::ToggleHotkey) {
+        let cap_toggle = *capturing == Some(CaptureTarget::ToggleHotkey);
+        let toggle_label = if cap_toggle {
             "请按任意键...".to_owned()
         } else {
             profile.hotkeys.toggle.display_label()
@@ -452,14 +464,24 @@ pub fn render_hotkey_card(
             ui.add_space(6.0);
             chip(ui, &toggle_label, 96.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_accent_button(ui, "设置", !running).clicked() {
-                    *capturing = Some(CaptureTarget::ToggleHotkey);
+                let clicked = if cap_toggle {
+                    small_danger_button(ui, "取消", !locked).clicked()
+                } else {
+                    small_accent_button(ui, "设置", !locked).clicked()
+                };
+                if clicked {
+                    *capturing = if cap_toggle {
+                        None
+                    } else {
+                        Some(CaptureTarget::ToggleHotkey)
+                    };
                 }
             });
         });
 
         ui.add_space(6.0);
-        let mode_label = if *capturing == Some(CaptureTarget::ModeHotkey) {
+        let cap_mode = *capturing == Some(CaptureTarget::ModeHotkey);
+        let mode_label = if cap_mode {
             "请按任意键...".to_owned()
         } else {
             profile.hotkeys.switch_mode.display_label()
@@ -469,8 +491,17 @@ pub fn render_hotkey_card(
             ui.add_space(19.0);
             chip(ui, &mode_label, 96.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_accent_button(ui, "设置", !running).clicked() {
-                    *capturing = Some(CaptureTarget::ModeHotkey);
+                let clicked = if cap_mode {
+                    small_danger_button(ui, "取消", !locked).clicked()
+                } else {
+                    small_accent_button(ui, "设置", !locked).clicked()
+                };
+                if clicked {
+                    *capturing = if cap_mode {
+                        None
+                    } else {
+                        Some(CaptureTarget::ModeHotkey)
+                    };
                 }
             });
         });
@@ -478,12 +509,12 @@ pub fn render_hotkey_card(
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("点「设置」后按任意键绑定，按 Esc 取消")
+                RichText::new("点「设置」后按任意键绑定，按 Esc 或再点取消")
                     .size(11.5)
                     .color(C_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_button(ui, "恢复默认", !running).clicked() {
+                if small_button(ui, "恢复默认", !locked).clicked() {
                     profile.hotkeys.toggle = KeyBinding::f6();
                     profile.hotkeys.switch_mode = KeyBinding::f7();
                     *capturing = None;

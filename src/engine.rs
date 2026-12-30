@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::{Profile, TriggerAction, WorkMode};
+use crate::config::{MouseButton, Profile, TriggerAction, WorkMode};
 use crate::win32::input::{send_key, send_mouse_button, send_scroll};
-use crate::win32::timer::{precise_wait, HighResTimerGuard};
+use crate::win32::keys::KeyBinding;
+use crate::win32::timer::PrecisionTimer;
 
 pub const KEY_PRESS_MIN: Duration = Duration::from_micros(200);
 
@@ -44,10 +45,91 @@ pub fn pulse_rate_hz(press_ms: u32, release_ms: u32) -> f64 {
     1000.0 / (total_ms as f64)
 }
 
+/// Advance an absolute tick deadline without cumulative drift; resync if lagged > 1 full interval.
+pub fn advance_deadline(current: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = current + interval;
+    if now > next + interval {
+        now + interval
+    } else {
+        next
+    }
+}
+
+/// RAII guard ensuring a pressed mouse button is always released even on early exit or unwind.
+struct MousePressGuard {
+    button: MouseButton,
+    held: bool,
+}
+
+impl MousePressGuard {
+    fn press(button: MouseButton) -> (Self, bool) {
+        let ok = send_mouse_button(button, true);
+        (Self { button, held: ok }, ok)
+    }
+
+    fn release(&mut self) -> bool {
+        if self.held {
+            self.held = false;
+            send_mouse_button(self.button, false)
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for MousePressGuard {
+    fn drop(&mut self) {
+        if self.held {
+            self.held = false;
+            let _ = send_mouse_button(self.button, false);
+        }
+    }
+}
+
+/// RAII guard ensuring a pressed keyboard key is always released even on early exit or unwind.
+struct KeyPressGuard<'a> {
+    key: &'a KeyBinding,
+    use_scancode: bool,
+    held: bool,
+}
+
+impl<'a> KeyPressGuard<'a> {
+    fn press(key: &'a KeyBinding, use_scancode: bool) -> (Self, bool) {
+        let ok = send_key(key, false, use_scancode);
+        (
+            Self {
+                key,
+                use_scancode,
+                held: ok,
+            },
+            ok,
+        )
+    }
+
+    fn release(&mut self) -> bool {
+        if self.held {
+            self.held = false;
+            send_key(self.key, true, self.use_scancode)
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for KeyPressGuard<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.held = false;
+            let _ = send_key(self.key, true, self.use_scancode);
+        }
+    }
+}
+
 pub struct Engine {
     running: bool,
     stop: Arc<AtomicBool>,
     counter: Arc<AtomicU64>,
+    uipi_blocked: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     started_at: Option<Instant>,
     active_mode: WorkMode,
@@ -66,6 +148,7 @@ impl Engine {
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
             counter: Arc::new(AtomicU64::new(0)),
+            uipi_blocked: Arc::new(AtomicBool::new(false)),
             worker: None,
             started_at: None,
             active_mode: WorkMode::Click,
@@ -75,6 +158,10 @@ impl Engine {
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    pub fn is_uipi_blocked(&self) -> bool {
+        self.uipi_blocked.load(Ordering::Relaxed)
     }
 
     pub fn active_mode(&self) -> WorkMode {
@@ -102,6 +189,7 @@ impl Engine {
             return;
         }
         self.stop.store(false, Ordering::SeqCst);
+        self.uipi_blocked.store(false, Ordering::Relaxed);
         self.running = true;
         self.started_at = Some(Instant::now());
         self.active_mode = profile.mode;
@@ -113,23 +201,34 @@ impl Engine {
 
         let stop = Arc::clone(&self.stop);
         let counter = Arc::clone(&self.counter);
+        let uipi_blocked = Arc::clone(&self.uipi_blocked);
         let snapshot = profile.clone();
 
         let handle = thread::Builder::new()
             .name("pulse-worker".to_owned())
             .spawn(move || {
-                let _timer_guard = HighResTimerGuard::acquire();
+                let timer = PrecisionTimer::acquire();
                 match snapshot.mode {
                     WorkMode::Click => match snapshot.click.action {
-                        TriggerAction::Repeat => run_click_repeat(&snapshot, &stop, &counter),
-                        TriggerAction::Pulse => run_click_pulse(&snapshot, &stop, &counter),
-                        TriggerAction::Hold => run_click_hold(&snapshot, &stop),
+                        TriggerAction::Repeat => {
+                            run_click_repeat(&snapshot, &timer, &stop, &counter, &uipi_blocked)
+                        }
+                        TriggerAction::Pulse => {
+                            run_click_pulse(&snapshot, &timer, &stop, &counter, &uipi_blocked)
+                        }
+                        TriggerAction::Hold => run_click_hold(&snapshot, &stop, &uipi_blocked),
                     },
-                    WorkMode::Scroll => run_scroll_loop(&snapshot, &stop, &counter),
+                    WorkMode::Scroll => {
+                        run_scroll_loop(&snapshot, &timer, &stop, &counter, &uipi_blocked)
+                    }
                     WorkMode::Keyboard => match snapshot.keyboard.action {
-                        TriggerAction::Repeat => run_keyboard_repeat(&snapshot, &stop, &counter),
-                        TriggerAction::Pulse => run_keyboard_pulse(&snapshot, &stop, &counter),
-                        TriggerAction::Hold => run_keyboard_hold(&snapshot, &stop),
+                        TriggerAction::Repeat => {
+                            run_keyboard_repeat(&snapshot, &timer, &stop, &counter, &uipi_blocked)
+                        }
+                        TriggerAction::Pulse => {
+                            run_keyboard_pulse(&snapshot, &timer, &stop, &counter, &uipi_blocked)
+                        }
+                        TriggerAction::Hold => run_keyboard_hold(&snapshot, &stop, &uipi_blocked),
                     },
                 }
             })
@@ -152,6 +251,7 @@ impl Engine {
             let _ = handle.join();
         }
         self.started_at = None;
+        self.uipi_blocked.store(false, Ordering::Relaxed);
     }
 }
 
@@ -161,9 +261,14 @@ impl Drop for Engine {
     }
 }
 
-fn sleep_remainder(t_start: Instant, interval: Duration, stop: &AtomicBool) {
-    if let Some(rem) = interval.checked_sub(t_start.elapsed()) {
-        precise_wait(rem, stop);
+fn record_send_result(ok: bool, counter: &AtomicU64, uipi_blocked: &AtomicBool) {
+    if ok {
+        counter.fetch_add(1, Ordering::Relaxed);
+        if uipi_blocked.load(Ordering::Relaxed) {
+            uipi_blocked.store(false, Ordering::Relaxed);
+        }
+    } else {
+        uipi_blocked.store(true, Ordering::Relaxed);
     }
 }
 
@@ -173,104 +278,148 @@ fn wait_until_stopped(stop: &AtomicBool) {
     }
 }
 
-fn run_click_repeat(profile: &Profile, stop: &AtomicBool, counter: &AtomicU64) {
+fn run_click_repeat(
+    profile: &Profile,
+    timer: &PrecisionTimer,
+    stop: &AtomicBool,
+    counter: &AtomicU64,
+    uipi_blocked: &AtomicBool,
+) {
     let interval = cycle_interval(profile.click.cps);
     let hold = effective_click_hold(profile.click.hold_ms, interval);
     let button = profile.click.button;
+    let mut next_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
-        send_mouse_button(button, true);
-        if !hold.is_zero() {
-            if let Some(rem) = hold.checked_sub(t0.elapsed()) {
-                precise_wait(rem, stop);
-            }
+        let press_start = Instant::now();
+        let (mut guard, down_ok) = MousePressGuard::press(button);
+        if down_ok && !hold.is_zero() {
+            timer.wait_until(press_start + hold, stop);
         }
-        send_mouse_button(button, false);
-        counter.fetch_add(1, Ordering::Relaxed);
-        sleep_remainder(t0, interval, stop);
+        let up_ok = guard.release();
+        record_send_result(down_ok && up_ok, counter, uipi_blocked);
+
+        next_tick = advance_deadline(next_tick, Instant::now(), interval);
+        timer.wait_until(next_tick, stop);
     }
 }
 
-fn run_click_pulse(profile: &Profile, stop: &AtomicBool, counter: &AtomicU64) {
+fn run_click_pulse(
+    profile: &Profile,
+    timer: &PrecisionTimer,
+    stop: &AtomicBool,
+    counter: &AtomicU64,
+    uipi_blocked: &AtomicBool,
+) {
     let press = Duration::from_millis(u64::from(profile.click.press_ms.max(5)));
     let release = Duration::from_millis(u64::from(profile.click.release_ms.max(5)));
     let button = profile.click.button;
 
     while !stop.load(Ordering::Relaxed) {
-        send_mouse_button(button, true);
-        precise_wait(press, stop);
-        send_mouse_button(button, false);
+        let (mut guard, down_ok) = MousePressGuard::press(button);
+        if down_ok {
+            timer.wait_duration(press, stop);
+        }
+        let up_ok = guard.release();
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        counter.fetch_add(1, Ordering::Relaxed);
-        precise_wait(release, stop);
+        record_send_result(down_ok && up_ok, counter, uipi_blocked);
+        timer.wait_duration(release, stop);
     }
 }
 
-fn run_click_hold(profile: &Profile, stop: &AtomicBool) {
-    let button = profile.click.button;
-    send_mouse_button(button, true);
+fn run_click_hold(profile: &Profile, stop: &AtomicBool, uipi_blocked: &AtomicBool) {
+    let (mut guard, down_ok) = MousePressGuard::press(profile.click.button);
+    if !down_ok {
+        uipi_blocked.store(true, Ordering::Relaxed);
+    }
     wait_until_stopped(stop);
-    send_mouse_button(button, false);
+    let _ = guard.release();
 }
 
-fn run_scroll_loop(profile: &Profile, stop: &AtomicBool, counter: &AtomicU64) {
+fn run_scroll_loop(
+    profile: &Profile,
+    timer: &PrecisionTimer,
+    stop: &AtomicBool,
+    counter: &AtomicU64,
+    uipi_blocked: &AtomicBool,
+) {
     let interval = cycle_interval(profile.scroll.sps);
     let direction = profile.scroll.direction;
     let lines = profile.scroll.lines_per_tick;
+    let mut next_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
-        send_scroll(direction, lines);
-        counter.fetch_add(1, Ordering::Relaxed);
-        sleep_remainder(t0, interval, stop);
+        let ok = send_scroll(direction, lines);
+        record_send_result(ok, counter, uipi_blocked);
+
+        next_tick = advance_deadline(next_tick, Instant::now(), interval);
+        timer.wait_until(next_tick, stop);
     }
 }
 
-fn run_keyboard_repeat(profile: &Profile, stop: &AtomicBool, counter: &AtomicU64) {
+fn run_keyboard_repeat(
+    profile: &Profile,
+    timer: &PrecisionTimer,
+    stop: &AtomicBool,
+    counter: &AtomicU64,
+    uipi_blocked: &AtomicBool,
+) {
     let interval = cycle_interval(profile.keyboard.kps);
     let hold = effective_key_hold(profile.keyboard.hold_ms, interval);
     let key = &profile.keyboard.key;
     let use_scancode = profile.keyboard.use_scancode;
+    let mut next_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
-        send_key(key, false, use_scancode);
-        if let Some(rem) = hold.checked_sub(t0.elapsed()) {
-            precise_wait(rem, stop);
+        let press_start = Instant::now();
+        let (mut guard, down_ok) = KeyPressGuard::press(key, use_scancode);
+        if down_ok {
+            timer.wait_until(press_start + hold, stop);
         }
-        send_key(key, true, use_scancode);
-        counter.fetch_add(1, Ordering::Relaxed);
-        sleep_remainder(t0, interval, stop);
+        let up_ok = guard.release();
+        record_send_result(down_ok && up_ok, counter, uipi_blocked);
+
+        next_tick = advance_deadline(next_tick, Instant::now(), interval);
+        timer.wait_until(next_tick, stop);
     }
 }
 
-fn run_keyboard_pulse(profile: &Profile, stop: &AtomicBool, counter: &AtomicU64) {
+fn run_keyboard_pulse(
+    profile: &Profile,
+    timer: &PrecisionTimer,
+    stop: &AtomicBool,
+    counter: &AtomicU64,
+    uipi_blocked: &AtomicBool,
+) {
     let press = Duration::from_millis(u64::from(profile.keyboard.press_ms.max(5)));
     let release = Duration::from_millis(u64::from(profile.keyboard.release_ms.max(5)));
     let key = &profile.keyboard.key;
     let use_scancode = profile.keyboard.use_scancode;
 
     while !stop.load(Ordering::Relaxed) {
-        send_key(key, false, use_scancode);
-        precise_wait(press, stop);
-        send_key(key, true, use_scancode);
+        let (mut guard, down_ok) = KeyPressGuard::press(key, use_scancode);
+        if down_ok {
+            timer.wait_duration(press, stop);
+        }
+        let up_ok = guard.release();
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        counter.fetch_add(1, Ordering::Relaxed);
-        precise_wait(release, stop);
+        record_send_result(down_ok && up_ok, counter, uipi_blocked);
+        timer.wait_duration(release, stop);
     }
 }
 
-fn run_keyboard_hold(profile: &Profile, stop: &AtomicBool) {
-    let key = &profile.keyboard.key;
-    let use_scancode = profile.keyboard.use_scancode;
-    send_key(key, false, use_scancode);
+fn run_keyboard_hold(profile: &Profile, stop: &AtomicBool, uipi_blocked: &AtomicBool) {
+    let (mut guard, down_ok) =
+        KeyPressGuard::press(&profile.keyboard.key, profile.keyboard.use_scancode);
+    if !down_ok {
+        uipi_blocked.store(true, Ordering::Relaxed);
+    }
     wait_until_stopped(stop);
-    send_key(key, true, use_scancode);
+    let _ = guard.release();
 }
 
 #[cfg(test)]
@@ -308,22 +457,18 @@ mod tests {
 
     #[test]
     fn key_hold_respects_user_duration_and_caps_at_high_kps() {
-        // 8 KPS = 125ms cycle, 60ms hold fits cleanly (< 80% = 100ms) -> ideal for MC 20 TPS.
         assert_eq!(
             effective_key_hold(60, cycle_interval(8.0)),
             Duration::from_millis(60)
         );
-        // 50 KPS = 20ms cycle, 5ms hold fits cleanly.
         assert_eq!(
             effective_key_hold(5, cycle_interval(50.0)),
             Duration::from_millis(5)
         );
-        // 500 KPS = 2ms cycle, 5ms hold is capped to 80% = 1.6ms.
         assert_eq!(
             effective_key_hold(5, cycle_interval(500.0)),
             Duration::from_micros(1600)
         );
-        // Zero hold falls back to minimal 200µs pulse.
         assert_eq!(effective_key_hold(0, cycle_interval(50.0)), KEY_PRESS_MIN);
     }
 
@@ -333,5 +478,32 @@ mod tests {
         assert!((mc_rate - 8.3333).abs() < 0.01);
         let charge_rate = pulse_rate_hz(300, 60);
         assert!((charge_rate - 2.7777).abs() < 0.01);
+    }
+
+    #[test]
+    fn advance_deadline_avoids_drift_and_resyncs_after_stall() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(10);
+        // Normal on-time tick: advances strictly from t0 + interval.
+        let t1 = advance_deadline(t0, t0 + Duration::from_millis(2), interval);
+        assert_eq!(t1, t0 + interval);
+        // Severe stall (> 2 intervals behind): resyncs to now + interval instead of bursting.
+        let stalled_now = t0 + Duration::from_millis(50);
+        let t2 = advance_deadline(t0, stalled_now, interval);
+        assert_eq!(t2, stalled_now + interval);
+    }
+
+    #[test]
+    fn record_send_result_tracks_uipi_blocks_without_inflating_count() {
+        let counter = AtomicU64::new(0);
+        let blocked = AtomicBool::new(false);
+
+        record_send_result(false, &counter, &blocked);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(blocked.load(Ordering::Relaxed));
+
+        record_send_result(true, &counter, &blocked);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert!(!blocked.load(Ordering::Relaxed));
     }
 }

@@ -3,14 +3,16 @@ pub mod profiles;
 pub mod widgets;
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, RichText,
+    Stroke, Vec2,
 };
 
-use crate::config::{AppConfig, ConfigStore, TriggerAction, WorkMode};
+use crate::config::{AppConfig, ConfigStore, LoadReport, TriggerAction, WorkMode};
 use crate::engine::Engine;
 use crate::ui::panels::{
     render_hotkey_card, render_mode_card, render_settings_card, CaptureTarget,
@@ -24,6 +26,44 @@ use crate::win32::hotkey::GlobalHotkeyHook;
 use crate::win32::keys::{KeyBinding, VK_ESCAPE};
 use crate::win32::{is_elevated, restart_as_admin, SingleInstanceGuard};
 
+const TOAST_TTL: Duration = Duration::from_secs(4);
+const UI_CLICK_START_DELAY: Duration = Duration::from_millis(1500);
+
+struct Toast {
+    short_text: String,
+    full_text: String,
+    is_error: bool,
+    created: Instant,
+}
+
+impl Toast {
+    fn new(msg: impl Into<String>, is_error: bool) -> Self {
+        let full_text = msg.into();
+        let single_line = full_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short_text = truncate_chars(&single_line, 28);
+        Self {
+            short_text,
+            full_text,
+            is_error,
+            created: Instant::now(),
+        }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        TOAST_TTL.checked_sub(self.created.elapsed())
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 pub struct PulseClickerApp {
     store: ConfigStore,
     config: AppConfig,
@@ -32,29 +72,58 @@ pub struct PulseClickerApp {
     single_instance: SingleInstanceGuard,
     profile_ui: ProfilePanelState,
     capturing: Option<CaptureTarget>,
+    pending_start_until: Option<Instant>,
     elevated: bool,
     applied_topmost: bool,
     dirty_since: Option<Instant>,
-    toast: Option<(String, Instant)>,
+    skip_exit_save: bool,
+    toast: Option<Toast>,
 }
 
 impl PulseClickerApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut store: ConfigStore,
-        config: AppConfig,
+        load_report: LoadReport,
         single_instance: SingleInstanceGuard,
     ) -> Self {
         configure_fonts_and_style(&cc.egui_ctx);
 
+        let config = load_report.config;
+        let toggle_vk = config.active().hotkeys.toggle.vk;
+        let mode_vk = config.active().hotkeys.switch_mode.vk;
+
         let repaint_ctx = cc.egui_ctx.clone();
-        let hook = GlobalHotkeyHook::start(Some(Arc::new(move || {
-            repaint_ctx.request_repaint();
-        })));
+        let hook = GlobalHotkeyHook::start(
+            toggle_vk,
+            mode_vk,
+            Some(Arc::new(move || {
+                repaint_ctx.request_repaint();
+            })),
+        );
         let (hotkey_hook, mut init_toast) = match hook {
             Ok(h) => (Some(h), None),
-            Err(err) => (None, Some((err, Instant::now()))),
+            Err(err) => (None, Some(Toast::new(err, true))),
         };
+
+        if let Some(warn) = load_report.warning {
+            init_toast = Some(Toast::new(warn, true));
+        } else if !store.storage_mode().path().exists() {
+            match store.save(&config) {
+                Ok(outcome) if outcome.fell_back_to_portable => {
+                    init_toast = Some(Toast::new("AppData 不可写，已切换为同目录便携模式", false));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[pulse-clicker] init save failed ({:?}): {err}",
+                        store.storage_mode()
+                    );
+                    init_toast = Some(Toast::new(err, true));
+                }
+            }
+        }
 
         let topmost = config.topmost;
         cc.egui_ctx
@@ -64,17 +133,6 @@ impl PulseClickerApp {
                 egui::WindowLevel::Normal
             }));
 
-        if !store.storage_mode().path().exists() {
-            if let Err(err) = store.save(&config) {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "[pulse-clicker] init save failed ({:?}): {err}",
-                    store.storage_mode()
-                );
-                init_toast = Some((err, Instant::now()));
-            }
-        }
-
         Self {
             store,
             config,
@@ -83,25 +141,40 @@ impl PulseClickerApp {
             single_instance,
             profile_ui: ProfilePanelState::default(),
             capturing: None,
+            pending_start_until: None,
             elevated: is_elevated(),
             applied_topmost: topmost,
             dirty_since: None,
+            skip_exit_save: false,
             toast: init_toast,
         }
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+    fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast::new(msg, is_error));
     }
 
     fn mark_dirty(&mut self) {
         self.dirty_since = Some(Instant::now());
     }
 
+    fn sync_hotkey_filter(&self) {
+        if let Some(hook) = &self.hotkey_hook {
+            let hk = &self.config.active().hotkeys;
+            hook.set_filter(hk.toggle.vk, hk.switch_mode.vk, self.capturing.is_some());
+        }
+    }
+
     fn save_now(&mut self) {
         self.dirty_since = None;
-        if let Err(err) = self.store.save(&self.config) {
-            self.set_toast(err);
+        match self.store.save(&self.config) {
+            Ok(outcome) if outcome.fell_back_to_portable => {
+                self.set_toast("AppData 不可写，已自动切换为同目录便携模式", false);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.set_toast(err, true);
+            }
         }
     }
 
@@ -113,30 +186,57 @@ impl PulseClickerApp {
         }
     }
 
-    fn start_engine(&mut self) {
+    fn is_busy(&self) -> bool {
+        self.engine.is_running() || self.pending_start_until.is_some()
+    }
+
+    fn start_engine_now(&mut self) {
         if self.engine.is_running() {
             return;
         }
+        self.pending_start_until = None;
         self.capturing = None;
         self.profile_ui.renaming = false;
+        self.profile_ui.just_started_rename = false;
+        self.sync_hotkey_filter();
         let profile = self.config.active().clone();
         self.engine.start(&profile);
     }
 
-    fn stop_engine(&mut self) {
+    fn start_from_ui_button(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.capturing = None;
+        self.profile_ui.renaming = false;
+        self.sync_hotkey_filter();
+        // Give the user 1.5s to move the pointer off PulseClicker before injecting mouse clicks,
+        // preventing accidental self-clicking or trapping Hold-mode mouse capture on our own window.
+        if self.config.active().mode == WorkMode::Click {
+            self.pending_start_until = Some(Instant::now() + UI_CLICK_START_DELAY);
+            self.set_toast("请在 1.5 秒内将鼠标移至目标窗口（用 F6 可即时启停）", false);
+        } else {
+            self.start_engine_now();
+        }
+    }
+
+    fn stop_all(&mut self) {
+        if self.pending_start_until.take().is_some() {
+            self.set_toast("已取消启动倒计时", false);
+        }
         self.engine.stop();
     }
 
-    fn toggle_engine(&mut self) {
-        if self.engine.is_running() {
-            self.stop_engine();
+    fn toggle_from_hotkey(&mut self) {
+        if self.is_busy() {
+            self.stop_all();
         } else {
-            self.start_engine();
+            self.start_engine_now();
         }
     }
 
     fn cycle_mode(&mut self) {
-        if self.engine.is_running() {
+        if self.is_busy() {
             return;
         }
         let next = self.config.active().mode.next();
@@ -145,44 +245,79 @@ impl PulseClickerApp {
         self.save_now();
     }
 
-    fn process_hotkeys(&mut self) {
+    fn process_hotkeys(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(hook) = &self.hotkey_hook {
             while let Some(ev) = hook.try_recv() {
                 events.push(ev);
             }
         }
+        if events.is_empty() {
+            return;
+        }
+
+        let typing_in_ui = !self.is_busy()
+            && self.capturing.is_none()
+            && (self.profile_ui.renaming || ctx.wants_keyboard_input());
 
         for ev in events {
             if let Some(target) = self.capturing {
                 self.capturing = None;
                 if ev.vk == VK_ESCAPE {
-                    self.set_toast("已取消按键捕获");
+                    self.set_toast("已取消按键捕获", false);
+                    self.sync_hotkey_filter();
                     continue;
                 }
                 let binding = KeyBinding::from_hook(ev.vk, ev.scan, ev.extended);
                 let label = binding.display_label();
                 match target {
                     CaptureTarget::ToggleHotkey => {
-                        self.config.active_mut().hotkeys.toggle = binding;
-                        self.set_toast(format!("开始/停止热键已设为 {label}"));
+                        let hk = &mut self.config.active_mut().hotkeys;
+                        if hk.switch_mode.matches_hotkey(binding.vk, binding.extended) {
+                            let prev_toggle = hk.toggle.clone();
+                            hk.toggle = binding;
+                            hk.switch_mode = prev_toggle;
+                            self.set_toast(
+                                format!("热键冲突，已与切换模式互换（开始/停止: {label}）"),
+                                false,
+                            );
+                        } else {
+                            hk.toggle = binding;
+                            self.set_toast(format!("开始/停止热键已设为 {label}"), false);
+                        }
                     }
                     CaptureTarget::ModeHotkey => {
-                        self.config.active_mut().hotkeys.switch_mode = binding;
-                        self.set_toast(format!("切换模式热键已设为 {label}"));
+                        let hk = &mut self.config.active_mut().hotkeys;
+                        if hk.toggle.matches_hotkey(binding.vk, binding.extended) {
+                            let prev_mode = hk.switch_mode.clone();
+                            hk.switch_mode = binding;
+                            hk.toggle = prev_mode;
+                            self.set_toast(
+                                format!("热键冲突，已与开始/停止互换（切换模式: {label}）"),
+                                false,
+                            );
+                        } else {
+                            hk.switch_mode = binding;
+                            self.set_toast(format!("切换模式热键已设为 {label}"), false);
+                        }
                     }
                     CaptureTarget::KeyboardKey => {
                         self.config.active_mut().keyboard.key = binding;
-                        self.set_toast(format!("连发按键已设为 {label}"));
+                        self.set_toast(format!("连发按键已设为 {label}"), false);
                     }
                 }
+                self.sync_hotkey_filter();
                 self.save_now();
+                continue;
+            }
+
+            if typing_in_ui {
                 continue;
             }
 
             let hotkeys = &self.config.active().hotkeys;
             if hotkeys.toggle.matches_hotkey(ev.vk, ev.extended) {
-                self.toggle_engine();
+                self.toggle_from_hotkey();
             } else if hotkeys.switch_mode.matches_hotkey(ev.vk, ev.extended) {
                 self.cycle_mode();
             }
@@ -190,21 +325,34 @@ impl PulseClickerApp {
     }
 
     fn request_admin_restart(&mut self, ctx: &egui::Context) {
-        self.stop_engine();
-        self.save_now();
+        self.stop_all();
+        if self.dirty_since.is_some() {
+            self.save_now();
+        }
         self.single_instance.release();
         match restart_as_admin() {
             Ok(()) => {
+                // Prevent old process from racing with the newly elevated instance on config.toml.
+                self.skip_exit_save = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(err) => {
-                self.single_instance.reacquire();
-                self.set_toast(err);
+                if !self.single_instance.reacquire() {
+                    self.set_toast("已有其他实例正在运行", true);
+                } else {
+                    self.set_toast(err, true);
+                }
             }
         }
     }
 
     fn counter_text(&self) -> String {
+        if let Some(until) = self.pending_start_until {
+            let secs = until
+                .checked_duration_since(Instant::now())
+                .map_or(0.0, |d| d.as_secs_f64());
+            return format!("即将开始: {secs:.1} 秒（请移至目标窗口）");
+        }
         let mode = if self.engine.is_running() {
             self.engine.active_mode()
         } else {
@@ -240,9 +388,15 @@ impl PulseClickerApp {
         }
     }
 
-    fn status_pill(&self) -> (&'static str, Color32, Color32) {
+    fn status_pill(&self) -> (String, Color32, Color32) {
+        if let Some(until) = self.pending_start_until {
+            let secs = until
+                .checked_duration_since(Instant::now())
+                .map_or(0.0, |d| d.as_secs_f64());
+            return (format!("准备 {secs:.1}s"), C_AMBER_BG, C_AMBER);
+        }
         if !self.engine.is_running() {
-            return ("已停止", C_RED_BG, C_RED);
+            return ("已停止".to_owned(), C_RED_BG, C_RED);
         }
         let text = match (self.engine.active_mode(), self.engine.active_action()) {
             (WorkMode::Scroll, _) => "滚轮中",
@@ -251,14 +405,14 @@ impl PulseClickerApp {
             (WorkMode::Keyboard, TriggerAction::Repeat) => "连按中",
             (WorkMode::Click, TriggerAction::Repeat) => "连点中",
         };
-        (text, C_GREEN_BG, C_GREEN)
+        (text.to_owned(), C_GREEN_BG, C_GREEN)
     }
 }
 
 impl Drop for PulseClickerApp {
     fn drop(&mut self) {
         self.engine.stop();
-        if self.dirty_since.is_some() {
+        if !self.skip_exit_save && self.dirty_since.is_some() {
             let _ = self.store.save(&self.config);
         }
     }
@@ -266,13 +420,24 @@ impl Drop for PulseClickerApp {
 
 impl eframe::App for PulseClickerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_engine();
-        self.save_now();
+        self.stop_all();
+        if !self.skip_exit_save && self.dirty_since.is_some() {
+            self.save_now();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.process_hotkeys();
+        self.process_hotkeys(ctx);
         self.flush_debounced_save();
+
+        // Advance UI button start countdown if active.
+        if let Some(until) = self.pending_start_until {
+            if Instant::now() >= until {
+                self.start_engine_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
 
         if self.engine.is_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -280,18 +445,22 @@ impl eframe::App for PulseClickerApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        if let Some((_, ts)) = &self.toast {
-            if ts.elapsed() > Duration::from_secs(4) {
+        if let Some(toast) = &self.toast {
+            if let Some(rem) = toast.remaining() {
+                ctx.request_repaint_after(rem);
+            } else {
                 self.toast = None;
             }
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.stop_engine();
-            self.save_now();
+            self.stop_all();
+            if !self.skip_exit_save && self.dirty_since.is_some() {
+                self.save_now();
+            }
         }
 
-        let running = self.engine.is_running();
+        let locked = self.is_busy();
 
         // Bottom fixed action bar
         egui::TopBottomPanel::bottom("action_bar")
@@ -303,15 +472,17 @@ impl eframe::App for PulseClickerApp {
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.config.topmost,
-                            RichText::new("窗口置顶").size(12.5).color(C_TEXT),
-                        )
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
+                    ui.add_enabled_ui(!locked, |ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.config.topmost,
+                                RichText::new("窗口置顶").size(12.5).color(C_TEXT),
+                            )
+                            .changed()
+                        {
+                            self.mark_dirty();
+                        }
+                    });
                     if self.config.topmost != self.applied_topmost {
                         self.applied_topmost = self.config.topmost;
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -324,8 +495,10 @@ impl eframe::App for PulseClickerApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some((msg, _)) = &self.toast {
-                            ui.label(RichText::new(msg).size(11.5).color(C_ACCENT));
+                        if let Some(toast) = &self.toast {
+                            let color = if toast.is_error { C_RED } else { C_ACCENT };
+                            ui.label(RichText::new(&toast.short_text).size(11.5).color(color))
+                                .on_hover_text(&toast.full_text);
                         } else {
                             let storage = self.store.storage_mode().label();
                             ui.label(
@@ -346,7 +519,7 @@ impl eframe::App for PulseClickerApp {
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(if running {
+                    .fill(if locked {
                         Color32::from_rgb(0x94, 0xd3, 0xa8)
                     } else {
                         C_GREEN
@@ -355,22 +528,27 @@ impl eframe::App for PulseClickerApp {
                     .corner_radius(CornerRadius::same(8));
                     let start_w = cols[0].available_width();
                     if cols[0]
-                        .add_enabled_ui(!running, |ui| {
+                        .add_enabled_ui(!locked, |ui| {
                             ui.add_sized(Vec2::new(start_w, 42.0), start_btn)
                         })
                         .inner
                         .clicked()
                     {
-                        self.start_engine();
+                        self.start_from_ui_button();
                     }
 
+                    let stop_label = if self.pending_start_until.is_some() {
+                        "✕  取 消"
+                    } else {
+                        "⏹  停 止"
+                    };
                     let stop_btn = egui::Button::new(
-                        RichText::new("⏹  停 止")
+                        RichText::new(stop_label)
                             .size(15.0)
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(if running {
+                    .fill(if locked {
                         C_RED
                     } else {
                         Color32::from_rgb(0xf4, 0xa5, 0xa5)
@@ -379,13 +557,13 @@ impl eframe::App for PulseClickerApp {
                     .corner_radius(CornerRadius::same(8));
                     let stop_w = cols[1].available_width();
                     if cols[1]
-                        .add_enabled_ui(running, |ui| {
+                        .add_enabled_ui(locked, |ui| {
                             ui.add_sized(Vec2::new(stop_w, 42.0), stop_btn)
                         })
                         .inner
                         .clicked()
                     {
-                        self.stop_engine();
+                        self.stop_all();
                     }
                 });
             });
@@ -411,11 +589,11 @@ impl eframe::App for PulseClickerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (pill_text, pill_bg, pill_fg) = self.status_pill();
-                        badge(ui, pill_text, pill_bg, pill_fg);
+                        badge(ui, &pill_text, pill_bg, pill_fg);
 
                         if self.elevated {
                             badge(ui, "管理员", C_GREEN_BG, C_GREEN);
-                        } else if small_accent_button(ui, "以管理员重启", !running)
+                        } else if small_accent_button(ui, "以管理员重启", !locked)
                             .on_hover_text("部分以管理员权限运行的游戏需要提权后才能接收输入")
                             .clicked()
                         {
@@ -434,28 +612,58 @@ impl eframe::App for PulseClickerApp {
                     }
                 });
 
+                if self.engine.is_running() && self.engine.is_uipi_blocked() && !self.elevated {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(C_RED_BG)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "⚠ 输入被当前管理员窗口拦截，请停止后点击「以管理员重启」",
+                                )
+                                .size(11.5)
+                                .color(C_RED),
+                            );
+                        });
+                }
+
                 ui.add_space(8.0);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let prev_capturing = self.capturing;
+
                         let prof_res = render_profiles_card(
                             ui,
                             &mut self.config,
                             &mut self.profile_ui,
-                            running,
+                            locked,
                         );
+                        if prof_res.clear_capture {
+                            self.capturing = None;
+                        }
+                        if prof_res.used_modal_dialog {
+                            if let Some(hook) = &self.hotkey_hook {
+                                hook.drain();
+                            }
+                        }
                         if prof_res.changed {
+                            self.sync_hotkey_filter();
                             self.save_now();
                         }
                         if prof_res.reset_counter {
                             self.engine.reset_count();
                         }
-                        if let Some(msg) = prof_res.status_msg {
-                            self.set_toast(msg);
+                        if let Some((msg, is_err)) = prof_res.status_msg {
+                            self.set_toast(msg, is_err);
                         }
 
-                        if render_mode_card(ui, self.config.active_mut(), running) {
+                        if render_mode_card(ui, self.config.active_mut(), locked) {
+                            self.capturing = None;
                             self.engine.reset_count();
                             self.mark_dirty();
                         }
@@ -464,7 +672,7 @@ impl eframe::App for PulseClickerApp {
                             ui,
                             self.config.active_mut(),
                             &mut self.capturing,
-                            running,
+                            locked,
                         );
                         if settings_changed {
                             self.mark_dirty();
@@ -477,9 +685,14 @@ impl eframe::App for PulseClickerApp {
                             ui,
                             self.config.active_mut(),
                             &mut self.capturing,
-                            running,
+                            locked,
                         ) {
+                            self.sync_hotkey_filter();
                             self.save_now();
+                        }
+
+                        if self.capturing != prev_capturing {
+                            self.sync_hotkey_filter();
                         }
                     });
             });
@@ -488,13 +701,19 @@ impl eframe::App for PulseClickerApp {
 
 fn configure_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
     let font_candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
+        "msyh.ttc",
+        "msyh.ttf",
+        "simhei.ttf",
+        "simsun.ttc",
+        "Deng.ttf",
     ];
-    for path in font_candidates {
-        if let Ok(bytes) = fs::read(path) {
+    for name in font_candidates {
+        if let Ok(bytes) = fs::read(fonts_dir.join(name)) {
             fonts
                 .font_data
                 .insert("cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));

@@ -29,8 +29,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let store = ConfigStore::discover();
-    let config = store.load();
-    let initial_topmost = config.topmost;
+    let load_report = store.load_with_report();
+    let initial_topmost = load_report.config.topmost;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_WINDOW_TITLE)
@@ -53,7 +53,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(PulseClickerApp::new(
                 cc,
                 store,
-                config,
+                load_report,
                 single_instance,
             )))
         }),

@@ -12,7 +12,7 @@
     .\scripts\build-release.ps1
 
 .EXAMPLE
-    .\scripts\build-release.ps1 -CopyTo "C:\Users\hutianxiang\Desktop\xiazai\连点器.exe" -SkipTests
+    .\scripts\build-release.ps1 -CopyTo "C:\Tools\pulse-clicker.exe" -SkipTests
 #>
 [CmdletBinding()]
 param(

@@ -4,25 +4,34 @@ pub mod keys;
 pub mod timer;
 
 #[cfg(windows)]
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::ptr;
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    LPARAM,
+};
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
 };
 
 pub const APP_WINDOW_TITLE: &str = "PulseClicker · 连点器";
@@ -39,22 +48,30 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    /// Acquire the single-instance mutex. Returns `None` if another instance is already running
-    /// (after attempting to focus the existing window).
+    /// Acquire the single-instance mutex. Returns `None` if another instance (normal OR elevated)
+    /// is already running, after attempting to focus the existing window.
     pub fn acquire_or_focus_existing() -> Option<Self> {
         #[cfg(windows)]
         {
             let name = to_wide(MUTEX_NAME);
             // SAFETY: Valid null-terminated UTF-16 string passed to CreateMutexW.
             let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+            // SAFETY: Immediate GetLastError check after CreateMutexW.
+            let last_err = unsafe { GetLastError() };
+
             if handle.is_null() {
-                // Fail open so security software restrictions don't prevent launching.
+                if last_err == ERROR_ACCESS_DENIED {
+                    // An elevated (Administrator) instance owns this named mutex with an admin-only
+                    // DACL. Focus that window and exit rather than spawning a duplicate instance.
+                    focus_existing_window(APP_WINDOW_TITLE);
+                    return None;
+                }
+                // Unknown restricted error -> fail open so the user isn't permanently locked out.
                 return Some(Self {
                     handle: ptr::null_mut(),
                 });
             }
-            // SAFETY: Immediate GetLastError check after CreateMutexW.
-            let last_err = unsafe { GetLastError() };
+
             if last_err == ERROR_ALREADY_EXISTS {
                 unsafe {
                     CloseHandle(handle);
@@ -84,14 +101,32 @@ impl SingleInstanceGuard {
     }
 
     /// Re-acquire the mutex after a cancelled UAC elevation attempt.
-    pub fn reacquire(&mut self) {
+    /// Returns `false` if another instance took ownership in the meantime.
+    pub fn reacquire(&mut self) -> bool {
         #[cfg(windows)]
-        if self.handle.is_null() {
+        {
+            if !self.handle.is_null() {
+                return true;
+            }
             let name = to_wide(MUTEX_NAME);
             let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
-            if !handle.is_null() {
-                self.handle = handle;
+            let last_err = unsafe { GetLastError() };
+            if handle.is_null() {
+                return last_err != ERROR_ACCESS_DENIED;
             }
+            if last_err == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return false;
+            }
+            self.handle = handle;
+            true
+        }
+
+        #[cfg(not(windows))]
+        {
+            true
         }
     }
 }
@@ -103,14 +138,98 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-pub fn focus_existing_window(title: &str) {
-    let title_w = to_wide(title);
-    // SAFETY: Standard Win32 window lookup and activation.
+struct FocusSearch {
+    target_title: String,
+    self_exe_name: Option<String>,
+    found: HWND,
+}
+
+#[cfg(windows)]
+fn process_exe_filename(pid: u32) -> Option<String> {
+    // SAFETY: Queries read-only process image path (succeeds across elevation via LIMITED_INFORMATION).
     unsafe {
-        let hwnd = FindWindowW(ptr::null(), title_w.as_ptr());
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc_handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_focus_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam as *mut FocusSearch) };
+    let mut title_buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+    if len <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+    if title != ctx.target_title {
+        return 1;
+    }
+
+    // Avoid falsely activating Explorer folders or browser tabs that happen to share the title.
+    let mut cls_buf = [0u16; 128];
+    let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+    if cls_len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+        if matches!(
+            cls.as_str(),
+            "CabinetWClass" | "Chrome_WidgetWin_1" | "MozillaWindowClass"
+        ) {
+            return 1;
+        }
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if let (Some(expected), Some(actual)) = (&ctx.self_exe_name, process_exe_filename(pid)) {
+        if &actual != expected {
+            return 1;
+        }
+    }
+
+    ctx.found = hwnd;
+    0
+}
+
+#[cfg(windows)]
+pub fn focus_existing_window(title: &str) {
+    let self_exe_name = std::env::current_exe().ok().and_then(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    });
+
+    let mut search = FocusSearch {
+        target_title: title.to_owned(),
+        self_exe_name,
+        found: ptr::null_mut(),
+    };
+    // SAFETY: `search` outlives the synchronous `EnumWindows` traversal.
+    unsafe {
+        EnumWindows(
+            Some(enum_focus_window_proc),
+            (&mut search as *mut FocusSearch) as LPARAM,
+        );
+        if !search.found.is_null() {
+            // Only restore if minimized so we never un-maximize an already maximized window.
+            if IsIconic(search.found) != 0 {
+                ShowWindow(search.found, SW_RESTORE);
+            }
+            SetForegroundWindow(search.found);
         }
     }
 }

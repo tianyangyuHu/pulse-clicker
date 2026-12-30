@@ -10,7 +10,9 @@ pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_F6: u16 = 0x75;
 pub const VK_F7: u16 = 0x76;
+pub const VK_F8: u16 = 0x77;
 pub const VK_LSHIFT: u16 = 0xA0;
+pub const VK_RSHIFT: u16 = 0xA1;
 
 /// Virtual keys that require `KEYEVENTF_EXTENDEDKEY` (E0 prefix) for DirectInput compatibility.
 pub fn is_extended_vk(vk: u16) -> bool {
@@ -24,6 +26,17 @@ pub fn is_extended_vk(vk: u16) -> bool {
         | 0xA3        // RControl
         | 0xA5        // RMenu (Right Alt)
     )
+}
+
+/// Whether `KEYEVENTF_EXTENDEDKEY` should be set when injecting via `KEYEVENTF_SCANCODE`.
+///
+/// Windows `WH_KEYBOARD_LL` sets `LLKHF_EXTENDED` for `VK_RSHIFT`, but in PS/2 Set 1 and
+/// DirectInput `DIK_RSHIFT` is pure scan code `0x36` WITHOUT an `E0` prefix.
+pub fn scancode_uses_extended_flag(vk: u16, extended: bool) -> bool {
+    if vk == VK_RSHIFT {
+        return false;
+    }
+    extended || is_extended_vk(vk)
 }
 
 #[cfg(windows)]
@@ -56,7 +69,11 @@ impl PartialEq for KeyBinding {
 
 impl KeyBinding {
     pub fn from_hook(vk: u16, scan: u16, extended: bool) -> Self {
-        let ext = extended || is_extended_vk(vk);
+        let ext = if vk == VK_RSHIFT {
+            false
+        } else {
+            extended || is_extended_vk(vk)
+        };
         let effective_scan = if scan != 0 {
             Some(scan & 0xFF)
         } else {
@@ -106,6 +123,15 @@ impl KeyBinding {
             scan: Some(0x41),
             extended: false,
             label: "F7".to_owned(),
+        }
+    }
+
+    pub fn f8() -> Self {
+        Self {
+            vk: VK_F8,
+            scan: Some(0x42),
+            extended: false,
+            label: "F8".to_owned(),
         }
     }
 
@@ -175,8 +201,8 @@ pub fn vk_display_name(vk: u16, extended: bool) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x90 => "NUM LOCK".to_owned(),
         0x91 => "SCROLL LOCK".to_owned(),
-        0xA0 => "LSHIFT".to_owned(),
-        0xA1 => "RSHIFT".to_owned(),
+        VK_LSHIFT => "LSHIFT".to_owned(),
+        VK_RSHIFT => "RSHIFT".to_owned(),
         0xA2 => "LCTRL".to_owned(),
         0xA3 => "RCTRL".to_owned(),
         0xA4 => "LALT".to_owned(),
@@ -207,7 +233,17 @@ mod tests {
         assert!(is_extended_vk(0xA3)); // Right Ctrl
         assert!(!is_extended_vk(VK_SPACE));
         assert!(!is_extended_vk(VK_F6));
+        assert!(!is_extended_vk(VK_RSHIFT));
         assert!(!is_extended_vk(0x41)); // 'A'
+    }
+
+    #[test]
+    fn rshift_never_sets_extended_flag_in_scancode_mode() {
+        let captured = KeyBinding::from_hook(VK_RSHIFT, 0x36, true);
+        assert!(!captured.extended);
+        assert_eq!(captured.scan, Some(0x36));
+        assert!(!scancode_uses_extended_flag(VK_RSHIFT, true));
+        assert!(scancode_uses_extended_flag(0xA3, false)); // RCTRL still gets E0
     }
 
     #[test]
@@ -219,6 +255,7 @@ mod tests {
         assert_eq!(vk_display_name(VK_SPACE, false), "空格 SPACE");
         assert_eq!(vk_display_name(VK_RETURN, false), "回车 ENTER");
         assert_eq!(vk_display_name(VK_RETURN, true), "NUM ENTER");
+        assert_eq!(vk_display_name(VK_RSHIFT, false), "RSHIFT");
     }
 
     #[test]
