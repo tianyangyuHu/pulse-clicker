@@ -1,0 +1,14 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Temporary & OS files
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local portable state & distribution outputs
+config.toml
+.portable
+dist/
