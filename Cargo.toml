@@ -7,6 +7,8 @@ authors = ["PulseClicker Contributors"]
 description = "Lightweight, high-precision native Windows auto clicker built with Rust, Win32 SendInput, and egui."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/tianyangyuHu/pulse-clicker"
+homepage = "https://github.com/tianyangyuHu/pulse-clicker"
 keywords = ["windows", "auto-clicker", "win32", "sendinput", "egui"]
 categories = ["gui", "os::windows-apis"]
 

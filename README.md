@@ -1,5 +1,7 @@
 # PulseClicker
 
+[![CI](https://github.com/tianyangyuHu/pulse-clicker/actions/workflows/ci.yml/badge.svg)](https://github.com/tianyangyuHu/pulse-clicker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tianyangyuHu/pulse-clicker)](https://github.com/tianyangyuHu/pulse-clicker/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-0078D6.svg)](https://www.microsoft.com/windows)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -16,7 +18,7 @@
 - **Independent High-Precision Speed (1–2000 ops/sec)**: Uses `timeBeginPeriod(1)` with a hybrid sleep/spin loop for accurate intervals across actions.
 - **Multi-Profile & TOML/JSON Portability**: Create, duplicate, rename, delete, import, and export profiles in both TOML and JSON formats.
 - **AppData & Portable Mode**: Stores configuration in `%APPDATA%` by default, or switches automatically to portable mode when `config.toml` or `.portable` exists next to the executable.
-- **Reliable Global Hotkeys**: Dedicated `WH_KEYBOARD_LL` hook (defaults `F6` / `F7`) with `LLKHF_INJECTED` filtering and anti-repeat debounce so injected keys never trigger your own hotkeys.
+- **Reliable Global Hotkeys & Self-Window Auto-Pause**: Dedicated `WH_KEYBOARD_LL` hook (defaults `F6` / `F7`) with lock-free VK filtering, `LLKHF_INJECTED` immunity, and automatic pause/release whenever PulseClicker itself is focused or hovered by the cursor.
 - **Single-Instance Mutex**: Prevents accidental duplicate windows and brings the existing window back into focus.
 - **One-Click Admin Restart**: Built-in **Restart as Administrator** UAC elevation to interact with elevated apps and games.
 

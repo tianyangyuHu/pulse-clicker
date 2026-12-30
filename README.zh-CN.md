@@ -1,5 +1,7 @@
 # PulseClicker
 
+[![CI](https://github.com/tianyangyuHu/pulse-clicker/actions/workflows/ci.yml/badge.svg)](https://github.com/tianyangyuHu/pulse-clicker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tianyangyuHu/pulse-clicker)](https://github.com/tianyangyuHu/pulse-clicker/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-0078D6.svg)](https://www.microsoft.com/windows)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -16,7 +18,7 @@
 - **独立高精度速率（1–2000 次/秒）**：结合 `timeBeginPeriod(1)` 与混合休眠/自旋等待机制，为不同动作提供独立、稳定的触发速率。
 - **多配置档与 TOML/JSON 导入导出**：支持新建、复制、重命名、删除配置档，以及 TOML 与 JSON 格式的导入导出。
 - **AppData 与绿色便携双模式**：默认将配置保存在 `%APPDATA%`；当程序同级目录存在 `config.toml` 或 `.portable` 文件时自动切换为便携模式。
-- **全局热键防抖与防回环**：通过独立 `WH_KEYBOARD_LL` 低级键盘钩子监听热键（默认 `F6` / `F7`），过滤 `LLKHF_INJECTED` 自身注入事件并具备防长按连发机制。
+- **全局热键防抖与本窗自动暂停**：独立 `WH_KEYBOARD_LL` 低级键盘钩子（默认 `F6` / `F7`），无锁热键过滤并免疫 `LLKHF_INJECTED` 自身注入；当连点器位于活动前台或鼠标悬停于本窗口时自动暂停并松键，切回目标窗口即时恢复。
 - **单实例互斥保护**：防止重复多开，再次启动时自动唤醒并置顶已有窗口。
 - **一键管理员重启**：内置 UAC 提权重启按钮（「以管理员重启」），轻松应对以管理员权限运行的游戏或窗口。
 
