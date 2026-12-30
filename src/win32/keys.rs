@@ -10,6 +10,7 @@ pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_F6: u16 = 0x75;
 pub const VK_F7: u16 = 0x76;
+pub const VK_LSHIFT: u16 = 0xA0;
 
 /// Virtual keys that require `KEYEVENTF_EXTENDEDKEY` (E0 prefix) for DirectInput compatibility.
 pub fn is_extended_vk(vk: u16) -> bool {
@@ -123,6 +124,15 @@ impl KeyBinding {
             scan: Some(0x1C),
             extended: false,
             label: "回车 ENTER".to_owned(),
+        }
+    }
+
+    pub fn lshift() -> Self {
+        Self {
+            vk: VK_LSHIFT,
+            scan: Some(0x2A),
+            extended: false,
+            label: "LSHIFT".to_owned(),
         }
     }
 }

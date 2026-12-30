@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Native Windows `SendInput` Engine**:
-  - 5-button mouse support (Left, Right, Middle, X1, X2) with both single-click and hold-to-release modes.
+  - 5-button mouse support (Left, Right, Middle, X1, X2) with unified **Repeat / Pulse / Hold** modes (adjustable hold ms, `60/60 ms` game-tick pulse presets with live Hz readout, and continuous hold lock).
   - Standard Windows mouse wheel scrolling (up/down direction).
-  - Arbitrary keyboard key injection with DirectInput hardware scan codes and `KEYEVENTF_EXTENDEDKEY` (`E0`) flag handling.
+  - Arbitrary keyboard key injection (with Space / Enter / LShift presets) supporting **Repeat / Pulse / Hold**, adjustable repeat hold duration (`0–200 ms`), DirectInput hardware scan codes, and `KEYEVENTF_EXTENDEDKEY` (`E0`) flags.
 - **Global Hotkey Hook (`WH_KEYBOARD_LL`)**:
   - Dedicated low-level keyboard hook filtering self-injected events via `LLKHF_INJECTED` and preventing key-repeat misfires with anti-repeat debounce.
 - **High-Precision Timing**:

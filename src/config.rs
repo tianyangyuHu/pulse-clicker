@@ -9,6 +9,9 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_PROFILE_NAME: &str = "默认方案";
 pub const MIN_RATE: f64 = 1.0;
 pub const MAX_RATE: f64 = 2000.0;
+pub const MAX_REPEAT_HOLD_MS: u32 = 200;
+pub const MIN_PULSE_MS: u32 = 5;
+pub const MAX_PULSE_MS: u32 = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,18 +39,33 @@ impl WorkMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ClickMode {
-    Single,
+pub enum TriggerAction {
+    /// Repeated taps controlled by rate (CPS/KPS) + hold_ms.
+    #[default]
+    #[serde(alias = "single")]
+    Repeat,
+    /// Periodic press/release pulse controlled directly by press_ms + release_ms.
+    Pulse,
+    /// Continuous hold-down: presses once on start and releases on stop.
     Hold,
 }
 
-impl ClickMode {
-    pub fn label(self) -> &'static str {
+impl TriggerAction {
+    pub fn click_label(self) -> &'static str {
         match self {
-            Self::Single => "单击",
-            Self::Hold => "长按",
+            Self::Repeat => "连点",
+            Self::Pulse => "脉冲",
+            Self::Hold => "按住",
+        }
+    }
+
+    pub fn keyboard_label(self) -> &'static str {
+        match self {
+            Self::Repeat => "连按",
+            Self::Pulse => "脉冲",
+            Self::Hold => "按住",
         }
     }
 }
@@ -105,7 +123,8 @@ impl ScrollDirection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClickSettings {
-    pub click_mode: ClickMode,
+    #[serde(alias = "click_mode")]
+    pub action: TriggerAction,
     pub button: MouseButton,
     pub cps: f64,
     pub hold_ms: u32,
@@ -116,12 +135,12 @@ pub struct ClickSettings {
 impl Default for ClickSettings {
     fn default() -> Self {
         Self {
-            click_mode: ClickMode::Single,
+            action: TriggerAction::Repeat,
             button: MouseButton::Left,
             cps: 50.0,
             hold_ms: 20,
-            press_ms: 300,
-            release_ms: 50,
+            press_ms: 60,
+            release_ms: 60,
         }
     }
 }
@@ -147,16 +166,24 @@ impl Default for ScrollSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardSettings {
+    pub action: TriggerAction,
     pub key: KeyBinding,
     pub kps: f64,
+    pub hold_ms: u32,
+    pub press_ms: u32,
+    pub release_ms: u32,
     pub use_scancode: bool,
 }
 
 impl Default for KeyboardSettings {
     fn default() -> Self {
         Self {
+            action: TriggerAction::Repeat,
             key: KeyBinding::space(),
             kps: 50.0,
+            hold_ms: 5,
+            press_ms: 60,
+            release_ms: 60,
             use_scancode: true,
         }
     }
@@ -209,15 +236,20 @@ impl Profile {
         } else {
             self.name = self.name.trim().to_owned();
         }
+
         self.click.cps = clamp_rate(self.click.cps);
-        self.click.hold_ms = self.click.hold_ms.min(100);
-        self.click.press_ms = self.click.press_ms.clamp(10, 2000);
-        self.click.release_ms = self.click.release_ms.clamp(5, 500);
+        self.click.hold_ms = self.click.hold_ms.min(MAX_REPEAT_HOLD_MS);
+        self.click.press_ms = self.click.press_ms.clamp(MIN_PULSE_MS, MAX_PULSE_MS);
+        self.click.release_ms = self.click.release_ms.clamp(MIN_PULSE_MS, MAX_PULSE_MS);
 
         self.scroll.sps = clamp_rate(self.scroll.sps);
         self.scroll.lines_per_tick = self.scroll.lines_per_tick.clamp(1, 20);
 
         self.keyboard.kps = clamp_rate(self.keyboard.kps);
+        self.keyboard.hold_ms = self.keyboard.hold_ms.min(MAX_REPEAT_HOLD_MS);
+        self.keyboard.press_ms = self.keyboard.press_ms.clamp(MIN_PULSE_MS, MAX_PULSE_MS);
+        self.keyboard.release_ms = self.keyboard.release_ms.clamp(MIN_PULSE_MS, MAX_PULSE_MS);
+
         if self.keyboard.key.vk == 0 {
             self.keyboard.key = KeyBinding::space();
         }
@@ -506,6 +538,8 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.profiles.len(), 1);
         assert_eq!(cfg.active().name, DEFAULT_PROFILE_NAME);
+        assert_eq!(cfg.active().click.action, TriggerAction::Repeat);
+        assert_eq!(cfg.active().keyboard.action, TriggerAction::Repeat);
         assert_eq!(cfg.active().hotkeys.toggle.vk, 0x75);
         assert_eq!(cfg.active().hotkeys.switch_mode.vk, 0x76);
     }
@@ -528,6 +562,9 @@ mod tests {
             },
             keyboard: KeyboardSettings {
                 kps: f64::NAN,
+                hold_ms: 999,
+                press_ms: 0,
+                release_ms: 8888,
                 ..Default::default()
             },
             ..Default::default()
@@ -536,12 +573,31 @@ mod tests {
 
         assert_eq!(profile.name, DEFAULT_PROFILE_NAME);
         assert_eq!(profile.click.cps, MAX_RATE);
-        assert_eq!(profile.click.hold_ms, 100);
-        assert_eq!(profile.click.press_ms, 10);
-        assert_eq!(profile.click.release_ms, 500);
+        assert_eq!(profile.click.hold_ms, MAX_REPEAT_HOLD_MS);
+        assert_eq!(profile.click.press_ms, MIN_PULSE_MS);
+        assert_eq!(profile.click.release_ms, MAX_PULSE_MS);
         assert_eq!(profile.scroll.sps, MIN_RATE);
         assert_eq!(profile.scroll.lines_per_tick, 1);
         assert_eq!(profile.keyboard.kps, 50.0);
+        assert_eq!(profile.keyboard.hold_ms, MAX_REPEAT_HOLD_MS);
+        assert_eq!(profile.keyboard.press_ms, MIN_PULSE_MS);
+        assert_eq!(profile.keyboard.release_ms, MAX_PULSE_MS);
+    }
+
+    #[test]
+    fn legacy_single_click_mode_alias_deserializes_to_repeat() {
+        let raw = r#"
+name = "旧方案"
+mode = "click"
+
+[click]
+click_mode = "single"
+button = "left"
+cps = 25.0
+"#;
+        let profile = deserialize_profile(raw, Some("toml")).unwrap();
+        assert_eq!(profile.click.action, TriggerAction::Repeat);
+        assert_eq!(profile.click.cps, 25.0);
     }
 
     #[test]
@@ -549,15 +605,15 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(cfg.delete_active_profile().is_err());
 
-        let p2 = cfg.create_profile("FPS 连点", true);
-        assert_eq!(p2, "FPS 连点");
-        assert_eq!(cfg.active().name, "FPS 连点");
+        let p2 = cfg.create_profile("MC 蹲起", true);
+        assert_eq!(p2, "MC 蹲起");
+        assert_eq!(cfg.active().name, "MC 蹲起");
 
-        let p3 = cfg.create_profile("FPS 连点", false);
-        assert_eq!(p3, "FPS 连点 2");
+        let p3 = cfg.create_profile("MC 蹲起", false);
+        assert_eq!(p3, "MC 蹲起 2");
         assert_eq!(cfg.profiles.len(), 3);
 
-        assert!(cfg.rename_active_profile("FPS 连点").is_err());
+        assert!(cfg.rename_active_profile("MC 蹲起").is_err());
         assert_eq!(cfg.rename_active_profile("视觉小说").unwrap(), "视觉小说");
         assert_eq!(cfg.active().name, "视觉小说");
 
@@ -569,11 +625,16 @@ mod tests {
     #[test]
     fn profile_toml_and_json_roundtrip() {
         let profile = Profile {
-            name: "RPG 刷怪".to_owned(),
+            name: "MC 蹲起催熟".to_owned(),
             mode: WorkMode::Keyboard,
             keyboard: KeyboardSettings {
+                action: TriggerAction::Pulse,
+                key: KeyBinding::lshift(),
                 kps: 120.5,
-                ..Default::default()
+                hold_ms: 60,
+                press_ms: 60,
+                release_ms: 60,
+                use_scancode: true,
             },
             scroll: ScrollSettings {
                 direction: ScrollDirection::Up,
@@ -633,7 +694,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let exe_dir = base.join("exe");
         fs::create_dir_all(&exe_dir).unwrap();
-        // Blocking file where a parent directory would need to be created forces AppData save to fail.
         let blocking_file = base.join("blocked_appdata");
         fs::write(&blocking_file, "x").unwrap();
 

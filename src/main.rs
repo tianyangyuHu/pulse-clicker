@@ -34,8 +34,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_WINDOW_TITLE)
-        .with_inner_size([432.0, 760.0])
-        .with_min_inner_size([396.0, 640.0])
+        .with_inner_size([436.0, 790.0])
+        .with_min_inner_size([400.0, 660.0])
         .with_icon(Arc::new(load_window_icon()));
     if initial_topmost {
         viewport = viewport.with_always_on_top();

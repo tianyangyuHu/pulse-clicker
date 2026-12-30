@@ -10,9 +10,9 @@
 
 ## Features
 
-- **Mouse Click & Hold (5 Buttons)**: Supports Left, Right, Middle, X1, and X2 mouse buttons in either repeated single-click or hold-and-release mode.
+- **Mouse 5 Buttons (Repeat / Pulse / Hold)**: Supports Left, Right, Middle, X1, and X2 across three trigger modes — high-speed **Repeat** (CPS + adjustable hold ms), **Pulse** (independent press/release ms with presets like `60/60 ms` for 20 TPS games & live Hz readout), and continuous **Hold** (stays pressed until stopped).
 - **Mouse Wheel Scrolling**: Standard Windows vertical scroll direction (Up / Down).
-- **Keyboard & Scan Code Injection**: Supports arbitrary virtual keys with DirectInput hardware scan codes and `E0` extended-key flags for high game compatibility.
+- **Keyboard & Scan Code Injection (Repeat / Pulse / Hold)**: Supports arbitrary keys (with quick Space / Enter / LShift presets), DirectInput hardware scan codes with `E0` extended-key flags, adjustable hold duration (`0–200 ms`), **Pulse** cycling (`60/60 ms`, etc.), and continuous **Hold**.
 - **Independent High-Precision Speed (1–2000 ops/sec)**: Uses `timeBeginPeriod(1)` with a hybrid sleep/spin loop for accurate intervals across actions.
 - **Multi-Profile & TOML/JSON Portability**: Create, duplicate, rename, delete, import, and export profiles in both TOML and JSON formats.
 - **AppData & Portable Mode**: Stores configuration in `%APPDATA%` by default, or switches automatically to portable mode when `config.toml` or `.portable` exists next to the executable.

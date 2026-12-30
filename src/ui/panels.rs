@@ -1,9 +1,13 @@
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Ui, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
-use crate::config::{ClickMode, MouseButton, Profile, ScrollDirection, WorkMode};
+use crate::config::{
+    MouseButton, Profile, ScrollDirection, TriggerAction, WorkMode, MAX_PULSE_MS,
+    MAX_REPEAT_HOLD_MS, MIN_PULSE_MS,
+};
+use crate::engine::pulse_rate_hz;
 use crate::ui::widgets::{
     card, chip, hint, int_slider_row, segmented, small_accent_button, small_button, speed_row,
-    C_ACCENT, C_HOVER, C_MUTED, C_TEXT,
+    C_ACCENT, C_CHIP, C_HOVER, C_MUTED, C_TEXT,
 };
 use crate::win32::keys::KeyBinding;
 
@@ -29,6 +33,13 @@ const RATE_PRESETS: &[(f64, &str)] = &[
     (250.0, "250/s"),
     (500.0, "500/s"),
     (1000.0, "1K/s"),
+];
+
+const PULSE_PRESETS: &[(u32, u32, &str)] = &[
+    (60, 60, "60/60 蹲起"),
+    (100, 100, "100/100"),
+    (300, 60, "300/60 蓄力"),
+    (500, 100, "500/100"),
 ];
 
 pub fn render_mode_card(ui: &mut Ui, profile: &mut Profile, running: bool) -> bool {
@@ -63,14 +74,15 @@ pub fn render_settings_card(
         WorkMode::Click => {
             card(ui, "点击设置", |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("点击方式").size(13.0).color(C_TEXT));
+                    ui.label(RichText::new("触发方式").size(13.0).color(C_TEXT));
                     ui.add_space(6.0);
                     if segmented(
                         ui,
-                        &mut profile.click.click_mode,
+                        &mut profile.click.action,
                         &[
-                            (ClickMode::Single, ClickMode::Single.label()),
-                            (ClickMode::Hold, ClickMode::Hold.label()),
+                            (TriggerAction::Repeat, TriggerAction::Repeat.click_label()),
+                            (TriggerAction::Pulse, TriggerAction::Pulse.click_label()),
+                            (TriggerAction::Hold, TriggerAction::Hold.click_label()),
                         ],
                         !running,
                     ) {
@@ -80,8 +92,8 @@ pub fn render_settings_card(
                 });
 
                 ui.add_space(8.0);
-                match profile.click.click_mode {
-                    ClickMode::Single => {
+                match profile.click.action {
+                    TriggerAction::Repeat => {
                         if speed_row(ui, "CPS", &mut profile.click.cps, CLICK_PRESETS, !running) {
                             changed = true;
                         }
@@ -91,34 +103,28 @@ pub fn render_settings_card(
                             "按住",
                             " ms",
                             &mut profile.click.hold_ms,
-                            0..=100,
+                            0..=MAX_REPEAT_HOLD_MS,
                             !running,
                         ) {
                             changed = true;
                         }
                     }
-                    ClickMode::Hold => {
-                        if int_slider_row(
+                    TriggerAction::Pulse => {
+                        if render_pulse_controls(
                             ui,
-                            "长按",
-                            " ms",
                             &mut profile.click.press_ms,
-                            10..=2000,
-                            !running,
-                        ) {
-                            changed = true;
-                        }
-                        ui.add_space(6.0);
-                        if int_slider_row(
-                            ui,
-                            "松开",
-                            " ms",
                             &mut profile.click.release_ms,
-                            5..=500,
                             !running,
                         ) {
                             changed = true;
                         }
+                    }
+                    TriggerAction::Hold => {
+                        render_hold_notice(
+                            ui,
+                            "开启后持续按住当前鼠标按键不松手，再按热键或停止即松开。",
+                            "适合 MC 挂机挖矿、右键持续放置 / 蓄力等场景（推荐用全局热键 F6 启停）。",
+                        );
                     }
                 }
 
@@ -156,7 +162,21 @@ pub fn render_settings_card(
                     });
                 });
 
-                hint(ui, "游戏/侧键无反应时可加大「按住」时长，或切换长按模式");
+                match profile.click.action {
+                    TriggerAction::Repeat => {
+                        hint(
+                            ui,
+                            "游戏/侧键无反应时可适当加大「按住」时长，或切换脉冲模式",
+                        );
+                    }
+                    TriggerAction::Pulse => {
+                        hint(
+                            ui,
+                            "按住与松开时长各自独立控制；MC 20 TPS 连续动作建议 60/60 ms",
+                        );
+                    }
+                    TriggerAction::Hold => {}
+                }
             });
         }
         WorkMode::Scroll => {
@@ -199,22 +219,47 @@ pub fn render_settings_card(
         }
         WorkMode::Keyboard => {
             card(ui, "键盘设置", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("触发方式").size(13.0).color(C_TEXT));
+                    ui.add_space(6.0);
+                    if segmented(
+                        ui,
+                        &mut profile.keyboard.action,
+                        &[
+                            (
+                                TriggerAction::Repeat,
+                                TriggerAction::Repeat.keyboard_label(),
+                            ),
+                            (TriggerAction::Pulse, TriggerAction::Pulse.keyboard_label()),
+                            (TriggerAction::Hold, TriggerAction::Hold.keyboard_label()),
+                        ],
+                        !running,
+                    ) {
+                        changed = true;
+                        reset_counter = true;
+                    }
+                });
+
+                ui.add_space(7.0);
                 let key_text = if *capturing == Some(CaptureTarget::KeyboardKey) {
                     "请按任意键 (Esc 取消)...".to_owned()
                 } else {
                     profile.keyboard.key.display_label()
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("按键").size(13.0).color(C_TEXT));
+                    ui.label(RichText::new("目标按键").size(13.0).color(C_TEXT));
                     ui.add_space(4.0);
-                    chip(ui, &key_text, 108.0);
+                    chip(ui, &key_text, 96.0);
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.columns(3, |cols| {
-                        let presets =
-                            [(KeyBinding::space(), "空格"), (KeyBinding::enter(), "回车")];
+                    ui.columns(4, |cols| {
+                        let presets = [
+                            (KeyBinding::space(), "空格"),
+                            (KeyBinding::enter(), "回车"),
+                            (KeyBinding::lshift(), "LShift"),
+                        ];
                         for (idx, (preset, label)) in presets.into_iter().enumerate() {
                             let selected = profile.keyboard.key == preset;
                             let (fill, fg) = if selected {
@@ -222,12 +267,12 @@ pub fn render_settings_card(
                             } else {
                                 (C_HOVER, C_TEXT)
                             };
-                            let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
+                            let btn = egui::Button::new(RichText::new(label).size(11.5).color(fg))
                                 .fill(fill)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(5));
                             if cols[idx]
-                                .add_sized(Vec2::new(cols[idx].available_width(), 26.0), btn)
+                                .add_sized(Vec2::new(cols[idx].available_width(), 25.0), btn)
                                 .clicked()
                             {
                                 profile.keyboard.key = preset;
@@ -237,12 +282,12 @@ pub fn render_settings_card(
                         }
 
                         let custom_btn =
-                            egui::Button::new(RichText::new("自定义…").size(12.0).color(C_ACCENT))
+                            egui::Button::new(RichText::new("自定义…").size(11.5).color(C_ACCENT))
                                 .fill(C_HOVER)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(5));
-                        if cols[2]
-                            .add_sized(Vec2::new(cols[2].available_width(), 26.0), custom_btn)
+                        if cols[3]
+                            .add_sized(Vec2::new(cols[3].available_width(), 25.0), custom_btn)
                             .clicked()
                         {
                             *capturing = Some(CaptureTarget::KeyboardKey);
@@ -251,17 +296,49 @@ pub fn render_settings_card(
                 });
 
                 ui.add_space(8.0);
-                if speed_row(ui, "KPS", &mut profile.keyboard.kps, RATE_PRESETS, !running) {
-                    changed = true;
+                match profile.keyboard.action {
+                    TriggerAction::Repeat => {
+                        if speed_row(ui, "KPS", &mut profile.keyboard.kps, RATE_PRESETS, !running) {
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        if int_slider_row(
+                            ui,
+                            "按住",
+                            " ms",
+                            &mut profile.keyboard.hold_ms,
+                            0..=MAX_REPEAT_HOLD_MS,
+                            !running,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    TriggerAction::Pulse => {
+                        if render_pulse_controls(
+                            ui,
+                            &mut profile.keyboard.press_ms,
+                            &mut profile.keyboard.release_ms,
+                            !running,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    TriggerAction::Hold => {
+                        render_hold_notice(
+                            ui,
+                            "开启后持续按住目标按键不松手，再按热键或停止即松开。",
+                            "适合自动奔跑（W）、持续潜行（LShift）等需要一直按住的按键。",
+                        );
+                    }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(7.0);
                 ui.add_enabled_ui(!running, |ui| {
                     if ui
                         .checkbox(
                             &mut profile.keyboard.use_scancode,
                             RichText::new("扫描码模式 (游戏 / DirectInput 兼容)")
-                                .size(13.0)
+                                .size(12.5)
                                 .color(C_TEXT),
                         )
                         .changed()
@@ -269,13 +346,91 @@ pub fn render_settings_card(
                         changed = true;
                     }
                 });
-
-                hint(ui, "默认保持勾选；极少数窗口收不到按键时可尝试取消");
             });
         }
     }
 
     (changed, reset_counter)
+}
+
+fn render_pulse_controls(
+    ui: &mut Ui,
+    press_ms: &mut u32,
+    release_ms: &mut u32,
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    if int_slider_row(
+        ui,
+        "按下",
+        " ms",
+        press_ms,
+        MIN_PULSE_MS..=MAX_PULSE_MS,
+        enabled,
+    ) {
+        changed = true;
+    }
+    ui.add_space(5.0);
+    if int_slider_row(
+        ui,
+        "松开",
+        " ms",
+        release_ms,
+        MIN_PULSE_MS..=MAX_PULSE_MS,
+        enabled,
+    ) {
+        changed = true;
+    }
+    ui.add_space(6.0);
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.columns(PULSE_PRESETS.len(), |cols| {
+            for (col, &(p, r, label)) in cols.iter_mut().zip(PULSE_PRESETS.iter()) {
+                let selected = *press_ms == p && *release_ms == r;
+                let (fill, fg) = if selected {
+                    (C_ACCENT, Color32::WHITE)
+                } else {
+                    (C_HOVER, C_TEXT)
+                };
+                let btn = egui::Button::new(RichText::new(label).size(11.0).color(fg))
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5));
+                if col
+                    .add_sized(Vec2::new(col.available_width(), 24.0), btn)
+                    .clicked()
+                {
+                    *press_ms = p;
+                    *release_ms = r;
+                    changed = true;
+                }
+            }
+        });
+    });
+
+    ui.add_space(5.0);
+    let total_ms = u64::from(*press_ms) + u64::from(*release_ms);
+    let hz = pulse_rate_hz(*press_ms, *release_ms);
+    ui.label(
+        RichText::new(format!(
+            "单次周期: {total_ms} ms · 等效速率 ≈ {hz:.1} 次/秒"
+        ))
+        .size(11.5)
+        .color(C_ACCENT),
+    );
+    changed
+}
+
+fn render_hold_notice(ui: &mut Ui, primary: &str, tip: &str) {
+    Frame::new()
+        .fill(C_CHIP)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(primary).size(12.5).color(C_TEXT));
+            ui.add_space(3.0);
+            ui.label(RichText::new(tip).size(11.5).color(C_MUTED));
+        });
 }
 
 pub fn render_hotkey_card(
